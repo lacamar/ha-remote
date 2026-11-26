@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use ha_remote::{Result, Ws, http_client, load_config, secret};
+use ha_remote::{Result, Ws, http_client, load_config};
 use serde_json::{Value, json};
 
 const HELPERS: [(&str, &str, &str); 4] = [
@@ -376,10 +376,23 @@ impl Setup {
     }
 }
 
+/// Asked each run so no admin token stays where user processes can read it.
+fn read_token() -> std::io::Result<String> {
+    let stty = |arg| std::process::Command::new("stty").arg(arg).status();
+    eprint!("HA admin token (not stored): ");
+    let _ = stty("-echo");
+    let mut token = String::new();
+    let read = std::io::stdin().read_line(&mut token);
+    let _ = stty("echo");
+    eprintln!();
+    read?;
+    Ok(token.trim().to_owned())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let cfg = load_config();
-    let token = secret("token");
+    let token = read_token()?;
     let s = Setup {
         url: cfg.url(),
         prefix: cfg.prefix(),

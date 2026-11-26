@@ -2,6 +2,8 @@
 # Local user whose sudo, polkit and lock screen prompts may be approved.
 user = "me"
 device_name = "Laptop"
+# Entity prefix of the user service's config.toml; defaults to the short hostname.
+# prefix = "laptop"
 url = "https://homeassistant.example.ts.net"
 # Long-lived token of a dedicated HA user, never the approver's.
 token = "<token>"

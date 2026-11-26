@@ -57,7 +57,6 @@ pub struct Config {
 #[derive(Deserialize)]
 pub struct HaConfig {
     pub url: String,
-    pub notify_service: Option<String>,
     pub person: Option<String>,
 }
 
@@ -110,13 +109,18 @@ pub fn short_hostname() -> String {
     hostname().split('.').next().unwrap_or_default().to_owned()
 }
 
+/// Entity id prefix: the configured one, else the short hostname.
+pub fn prefix(configured: Option<&str>) -> String {
+    let raw = match configured {
+        Some(p) if !p.is_empty() => p.to_owned(),
+        _ => short_hostname().to_lowercase(),
+    };
+    slug(&raw)
+}
+
 impl Config {
     pub fn prefix(&self) -> String {
-        let raw = match self.prefix.as_deref() {
-            Some(p) if !p.is_empty() => p.to_owned(),
-            _ => short_hostname().to_lowercase(),
-        };
-        slug(&raw)
+        prefix(self.prefix.as_deref())
     }
 
     pub fn name(&self) -> String {
@@ -141,20 +145,6 @@ fn slug(s: &str) -> String {
         }
     }
     out.trim_matches('_').to_owned()
-}
-
-pub fn secret(key: &str) -> String {
-    let out = std::process::Command::new("secret-tool")
-        .args(["lookup", "service", "ha-remote", "key", key])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .trim_end_matches('\n')
-            .to_owned(),
-        _ => fatal(&format!(
-            "secret missing: secret-tool store --label='ha-remote {key}' service ha-remote key {key}"
-        )),
-    }
 }
 
 /// Runs a command with a timeout, like `subprocess.run(..., capture_output=True, timeout=...)`.

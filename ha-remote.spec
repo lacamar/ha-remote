@@ -16,7 +16,6 @@ BuildRequires: systemd-rpm-macros
 Requires: wtype
 Requires: brightnessctl
 Requires: playerctl
-Requires: libsecret
 Requires: niri
 Requires: /usr/bin/noctalia
 Requires: pam

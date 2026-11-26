@@ -15,9 +15,11 @@ The agent connects out to HA over WebSocket, so it needs no broker and no inboun
 
 1. In HA, create a dedicated admin user for ha-remote (not the one your phone app logs in as),
    log in as it and create a long-lived access token (profile > Security).
-2. `secret-tool store --label='ha-remote token' service ha-remote key token`
+2. Set up `ha-remote-auth` with that token (see Phone approval below); the user service reaches HA
+   only through it, so no token is readable by your user.
 3. `cp /usr/share/ha-remote/config.example.toml ~/.config/ha-remote/config.toml` and edit it.
-4. `ha-remote-setup` creates the helpers, template entities, automations and a dashboard in HA.
+4. `ha-remote-setup` asks for the token and creates the helpers, template entities, automations
+   and a dashboard in HA.
 5. `systemctl --user enable --now ha-remote`
 6. For Apple Home, add `input_boolean` to the domains your HomeKit Bridge exposes. The Lock is its
    own HomeKit accessory: pair it with the code setup leaves in HA's notifications.
@@ -29,7 +31,7 @@ backlight; the packaged udev rule opens only its vendor HID interface to the sea
 
     sudo install -m600 /usr/share/ha-remote/auth.example.toml /etc/ha-remote/auth.toml   # then edit
     sudo systemctl enable --now ha-remote-auth
-    sudo ha-remote-auth enable
+    sudo ha-remote-auth enable    # optional: only for phone approval
 
 `enable` puts `pam_exec` in front of the password for `sudo`, `sudo-i`, `polkit-1` and `login`
 (`disable` undoes it). A sudo or polkit prompt pushes Approve and Deny to the phone while the
@@ -53,10 +55,11 @@ The root service holds its own token and checks that every tap came from the app
 with a one-time code. The token must not belong to the approver, or anything holding it could
 forge a tap.
 
+For the user service, `ha-remote-auth` only posts that device's sensors (`prefix` in auth.toml,
+the short hostname by default, must match config.toml), reads and toggles its switches and sends
+plain notifications.
+
 Limits:
-- The user service's keyring token is an HA admin token. Anything running as you can read it,
-  watch for the one-time code and send the phone a look-alike notification: one careless tap
-  then grants root. Treat a tap as a password entry.
 - `never` matches the command text only (`sudo /bin/rm` slips past it); it is a convenience, not
   a control.
 - ssh detection looks for an `sshd` ancestor; a process detached from the ssh session

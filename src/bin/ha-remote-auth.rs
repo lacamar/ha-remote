@@ -359,6 +359,7 @@ struct Config {
     approver_user_id: String,
     user: String,
     device_name: Option<String>,
+    prefix: Option<String>,
     timeout_s: Option<toml::Value>,
     #[serde(default)]
     policy: Policy,
@@ -422,8 +423,37 @@ enum Msg {
         s: f64,
     },
     Auth(AuthReq),
+    Ha {
+        id: u64,
+        op: HaOp,
+    },
+    Subscribe {
+        entities: Vec<String>,
+    },
     #[serde(other)]
     Other,
+}
+
+/// What the user daemon may do in HA through us; it holds no token of its own.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum HaOp {
+    State {
+        entity_id: String,
+        state: Value,
+        attributes: Value,
+    },
+    Get {
+        entity_id: String,
+    },
+    Toggle {
+        entity_id: String,
+        on: bool,
+    },
+    Notify {
+        title: String,
+        message: String,
+    },
 }
 
 #[derive(Deserialize, PartialEq, Clone, Copy)]
@@ -499,6 +529,9 @@ struct Auth {
     approver: String,
     user: User,
     name: String,
+    prefix: String,
+    user_entities: RefCell<Option<Vec<String>>>,
+    user_subs: Cell<Option<[u64; 2]>>,
     timeout: Duration,
     tap: HashSet<String>,
     never: Vec<Regex>,
@@ -538,6 +571,9 @@ impl Auth {
             user: getpwnam(&cfg.user)
                 .unwrap_or_else(|| fatal(&format!("no such user: {}", cfg.user))),
             name: cfg.device_name.unwrap_or_else(ha_remote::short_hostname),
+            prefix: ha_remote::prefix(cfg.prefix.as_deref()),
+            user_entities: RefCell::default(),
+            user_subs: Cell::new(None),
             timeout: Duration::from_secs_f64(timeout.max(0.0)),
             tap: policy
                 .tap
@@ -659,23 +695,112 @@ impl Auth {
     }
 
     async fn service(&self, domain: &str, name: &str, data: Value) -> Result<()> {
+        self.rest(&format!("services/{domain}/{name}"), Some(data))
+            .await
+            .map(drop)
+    }
+
+    /// POST with a body, else GET; a missing entity reads as null.
+    async fn rest(&self, path: &str, body: Option<Value>) -> Result<Value> {
         #[cfg(test)]
         {
             self.calls
                 .borrow_mut()
-                .push((domain.into(), name.into(), data));
-            Ok(())
+                .push((path.into(), String::new(), body.unwrap_or_default()));
+            Ok(Value::Null)
         }
         #[cfg(not(test))]
         {
-            self.http
-                .post(format!("{}/api/services/{domain}/{name}", self.url))
-                .json(&data)
-                .timeout(Duration::from_secs(10))
-                .send()
-                .await?
-                .error_for_status()?;
-            Ok(())
+            let url = format!("{}/api/{path}", self.url);
+            let req = match body {
+                Some(b) => self.http.post(url).json(&b),
+                None => self.http.get(url),
+            };
+            let r = req.timeout(Duration::from_secs(10)).send().await?;
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(Value::Null);
+            }
+            Ok(r.error_for_status()?.json().await.unwrap_or_default())
+        }
+    }
+
+    fn owns(&self, entity: &str, domains: &[&str]) -> bool {
+        entity.split_once('.').is_some_and(|(domain, obj)| {
+            domains.contains(&domain)
+                && obj
+                    .strip_prefix(self.prefix.as_str())
+                    .and_then(|o| o.strip_prefix('_'))
+                    .is_some_and(|o| !o.is_empty())
+                && obj
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+    }
+
+    async fn ha_op(&self, op: HaOp) -> Result<Value> {
+        match op {
+            HaOp::State {
+                entity_id,
+                state,
+                attributes,
+            } if self.owns(&entity_id, &["sensor", "binary_sensor"]) => {
+                let body = json!({"state": state, "attributes": attributes});
+                self.rest(&format!("states/{entity_id}"), Some(body))
+                    .await
+                    .map(|_| Value::Null)
+            }
+            HaOp::Get { entity_id } if self.owns(&entity_id, &["input_boolean"]) => {
+                Ok(self.rest(&format!("states/{entity_id}"), None).await?["state"].take())
+            }
+            HaOp::Toggle { entity_id, on } if self.owns(&entity_id, &["input_boolean"]) => {
+                let verb = if on { "turn_on" } else { "turn_off" };
+                self.service("input_boolean", verb, json!({"entity_id": entity_id}))
+                    .await?;
+                Ok(Value::Null)
+            }
+            // Text only: no actions or links that could pass for an approval.
+            HaOp::Notify { title, message } => {
+                self.service(
+                    "notify",
+                    &self.notify_service,
+                    json!({"title": title, "message": message}),
+                )
+                .await?;
+                Ok(Value::Null)
+            }
+            _ => Err(format!("not an entity of {}", self.prefix).into()),
+        }
+    }
+
+    fn subscribe_user(&self) {
+        let Some(entities) = self.user_entities.borrow().clone() else {
+            return;
+        };
+        if self.ws.borrow().is_none() {
+            return;
+        }
+        for sub in self.user_subs.take().into_iter().flatten() {
+            let id = self.next_id();
+            self.ws_send(json!({"id": id, "type": "unsubscribe_events", "subscription": sub}));
+        }
+        let trigger = self.next_id();
+        self.ws_send(json!({"id": trigger, "type": "subscribe_trigger",
+                            "trigger": {"platform": "state", "entity_id": entities}}));
+        let cmd = self.next_id();
+        self.ws_send(json!({"id": cmd, "type": "subscribe_events", "event_type": "ha_remote_cmd"}));
+        self.user_subs.set(Some([trigger, cmd]));
+    }
+
+    fn on_event(self: &Rc<Self>, data: &Value) {
+        let id = data["id"].as_u64();
+        match self.user_subs.get() {
+            Some([trigger, _]) if id == Some(trigger) => self.agent_write(
+                json!({"type": "trigger", "trigger": data["event"]["variables"]["trigger"]}),
+            ),
+            Some([_, cmd]) if id == Some(cmd) => {
+                self.agent_write(json!({"type": "cmd", "data": data["event"]["data"]}))
+            }
+            _ => self.on_action(&data["event"]),
         }
     }
 
@@ -1054,6 +1179,24 @@ impl Auth {
                     let _ = writer.send(format!("{}\n", json!({"ok": ok})).into_bytes());
                     return Ok(());
                 }
+                Msg::Ha { id, op } if owner => {
+                    let (me, writer) = (self.clone(), writer.clone());
+                    spawn_local(async move {
+                        let reply = match me.ha_op(op).await {
+                            Ok(v) => json!({"id": id, "result": v}),
+                            Err(e) => json!({"id": id, "error": e.to_string()}),
+                        };
+                        let _ = writer.send(format!("{reply}\n").into_bytes());
+                    });
+                }
+                Msg::Subscribe { entities } if owner => {
+                    if entities.iter().all(|e| self.owns(e, &["input_boolean"])) {
+                        self.user_entities.replace(Some(entities));
+                        self.subscribe_user();
+                    } else {
+                        warn!("refusing subscription outside {}", self.prefix);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1154,6 +1297,8 @@ impl Auth {
         for request in requests {
             self.subscribe(&request);
         }
+        self.subscribe_user();
+        self.agent_write(json!({"type": "ha_connected"}));
     }
 
     async fn listen(self: &Rc<Self>, delay: &mut u64) -> Result<()> {
@@ -1170,7 +1315,10 @@ impl Auth {
                 tokio::select! {
                     msg = ws.recv() => match msg? {
                         None => return Ok(()),
-                        Some(data) if data["type"] == "event" => self.on_action(&data["event"]),
+                        Some(data) if data["type"] == "event" => self.on_event(&data),
+                        Some(data) if data["type"] == "result" && data["success"] == false => {
+                            warn!("HA request {} failed: {}", data["id"], data["error"]);
+                        }
                         Some(_) => {}
                     },
                     Some(out) = outbox.recv() => ws.send(&out).await?,
@@ -1180,6 +1328,7 @@ impl Auth {
         .await;
         self.connected.set(false);
         self.ws.replace(None);
+        self.user_subs.set(None);
         result
     }
 
@@ -1411,6 +1560,38 @@ mod tests {
                 assert!(a.get(1).is_none());
             })
             .await;
+    }
+
+    #[tokio::test]
+    async fn ha_proxy() {
+        let a = make("prefix = \"lap\"");
+        let op = |v: Value| serde_json::from_value::<HaOp>(v).unwrap();
+        let state = |e: &str| op(json!({"state": {"entity_id": e, "state": 1, "attributes": {}}}));
+        assert!(a.ha_op(state("sensor.lap_power")).await.is_ok());
+        assert_eq!(
+            a.calls.borrow().last().unwrap().0,
+            "states/sensor.lap_power"
+        );
+        for bad in [
+            "sensor.door",
+            "sensor.lap_",
+            "sensor.lapx_a",
+            "sensor.lap_../x",
+            "lock.lap_a",
+        ] {
+            assert!(a.ha_op(state(bad)).await.is_err(), "{bad}");
+        }
+        assert!(
+            a.ha_op(op(json!({"get": {"entity_id": "sensor.lap_power"}})))
+                .await
+                .is_err()
+        );
+        let toggle = op(json!({"toggle": {"entity_id": "input_boolean.lap_job", "on": true}}));
+        assert!(a.ha_op(toggle).await.is_ok());
+        assert_eq!(
+            a.calls.borrow().last().unwrap().0,
+            "services/input_boolean/turn_on"
+        );
     }
 
     #[test]

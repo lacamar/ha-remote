@@ -4,18 +4,17 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Output;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ha_remote::{
-    AUTH_SOCKET, Config, Result, Ws, error, exit_if_fatal, http_client, http_error, info,
-    load_config, py_round, run_timeout, secret, tailscale_note, utc_now_iso, warn,
+    AUTH_SOCKET, Config, Result, error, info, load_config, py_round, run_timeout, utc_now_iso, warn,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
@@ -338,10 +337,9 @@ struct Snapshot {
     title: Option<String>,
 }
 
+type Reply = std::result::Result<Value, String>;
+
 struct Remote {
-    url: String,
-    token: String,
-    notify_service: Option<String>,
     player: String,
     job_unit: String,
     prefix: String,
@@ -351,29 +349,22 @@ struct Remote {
     job_entity: String,
     actions: Vec<(String, Action, f64)>,
     dev: Devices,
-    http: reqwest::Client,
     st: Mutex<State>,
     sent: Mutex<HashMap<String, Value>>,
     poll_now: Notify,
     to_auth: mpsc::UnboundedSender<Value>,
+    linked: AtomicBool,
+    ids: AtomicU64,
+    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
     idle: AtomicBool,
 }
 
 impl Remote {
     fn new(cfg: &Config, to_auth: mpsc::UnboundedSender<Value>) -> Remote {
-        let token = secret("token");
         let prefix = cfg.prefix();
         let e = |domain: &str, obj: &str| format!("{domain}.{prefix}_{obj}");
         let job_entity = e("input_boolean", "job");
         Remote {
-            url: cfg.url(),
-            http: http_client(
-                &token,
-                Some(Duration::from_secs(10)),
-                Some(Duration::from_secs(10)),
-            ),
-            token,
-            notify_service: cfg.ha.notify_service.clone().filter(|s| !s.is_empty()),
             player: cfg.player.clone(),
             job_unit: cfg.job_unit.clone(),
             name: cfg.name(),
@@ -409,6 +400,9 @@ impl Remote {
             sent: Mutex::new(HashMap::new()),
             poll_now: Notify::new(),
             to_auth,
+            linked: AtomicBool::new(false),
+            ids: AtomicU64::new(0),
+            pending: Mutex::default(),
             idle: AtomicBool::new(false),
             prefix,
         }
@@ -420,6 +414,10 @@ impl Remote {
 
     fn sent(&self) -> MutexGuard<'_, HashMap<String, Value>> {
         self.sent.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pending(&self) -> MutexGuard<'_, HashMap<u64, oneshot::Sender<Reply>>> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn tell_auth(&self, msg: Value) {
@@ -790,10 +788,8 @@ impl Remote {
     }
 
     fn notify(&self, title: &str, message: &str) -> Result<()> {
-        let Some(ns) = &self.notify_service else {
-            return Ok(());
-        };
-        self.block_on_ha(self.service("notify", ns, json!({"title": title, "message": message})))
+        self.block_on_ha(self.ha(json!({"notify": {"title": title, "message": message}})))
+            .map(drop)
     }
 
     fn say_offline(&self) {
@@ -807,29 +803,36 @@ impl Remote {
         }
     }
 
-    async fn service(&self, domain: &str, name: &str, data: Value) -> Result<()> {
-        let url = format!("{}/api/services/{domain}/{name}", self.url);
-        self.http
-            .post(url)
-            .json(&data)
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(())
+    /// One HA operation, run by ha-remote-auth: it holds the only token.
+    async fn ha(&self, op: Value) -> Result<Value> {
+        if !self.linked.load(Ordering::Relaxed) {
+            return Err("ha-remote-auth is not running".into());
+        }
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.pending().insert(id, tx);
+        self.tell_auth(json!({"type": "ha", "id": id, "op": op}));
+        let reply = tokio::time::timeout(Duration::from_secs(15), rx).await;
+        self.pending().remove(&id);
+        match reply {
+            Ok(Ok(r)) => Ok(r?),
+            Ok(Err(_)) => Err("ha-remote-auth disconnected".into()),
+            Err(_) => Err("ha-remote-auth timed out".into()),
+        }
+    }
+
+    async fn toggle(&self, entity_id: &str, on: bool) -> Result<()> {
+        self.ha(json!({"toggle": {"entity_id": entity_id, "on": on}}))
+            .await
+            .map(drop)
     }
 
     async fn post_state(&self, entity_id: &str, state: Value, attributes: Value) -> Result<()> {
-        let body = json!({"state": state, "attributes": attributes});
+        let body = json!({"entity_id": entity_id, "state": state, "attributes": attributes});
         if self.sent().get(entity_id) == Some(&body) {
             return Ok(());
         }
-        let url = format!("{}/api/states/{entity_id}", self.url);
-        self.http
-            .post(url)
-            .json(&body)
-            .send()
-            .await?
-            .error_for_status()?;
+        self.ha(json!({ "state": body })).await?;
         self.sent().insert(entity_id.to_owned(), body);
         Ok(())
     }
@@ -918,100 +921,108 @@ impl Remote {
             let this = self.clone();
             let id = entity_id.clone();
             tokio::spawn(async move {
-                if let Err(e) = this
-                    .service("input_boolean", "turn_off", json!({"entity_id": id}))
-                    .await
-                {
-                    error!("turn_off {id} failed: {}", describe(&e));
+                if let Err(e) = this.toggle(&id, false).await {
+                    error!("turn_off {id} failed: {e}");
                 }
             });
             tokio::spawn(self.clone().call(entity_id));
         }
     }
 
-    async fn listen(
-        self: &Arc<Self>,
-        queue: &mpsc::UnboundedSender<Value>,
-        delay: &mut u64,
-    ) -> Result<()> {
-        let mut ws = Ws::connect(&self.url, true).await?;
-        ws.auth(&self.token).await?;
-        *delay = 1;
-        let entities: Vec<&str> = self.actions.iter().map(|(e, _, _)| e.as_str()).collect();
-        ws.send(&json!({"id": 1, "type": "subscribe_trigger",
-                        "trigger": {"platform": "state", "entity_id": entities}}))
-            .await?;
-        ws.send(&json!({"id": 2, "type": "subscribe_events", "event_type": "ha_remote_cmd"}))
-            .await?;
+    fn reconnected(&self) {
         // HA may have restarted and lost pushed states.
         self.sent().clear();
         self.poll_now.notify_one();
-        info!("connected");
-        while let Some(data) = ws.recv().await? {
-            if data["type"] == "result" && !truthy(data.get("success")) {
-                let err = data.get("error").map_or("None".into(), Value::to_string);
-                return Err(ha_remote::Fatal(format!("subscribe failed: {err}")).into());
-            }
-            if data["type"] != "event" {
-                continue;
-            }
-            match data["id"].as_i64() {
-                Some(1) => self.on_trigger(&data["event"]["variables"]["trigger"]),
-                Some(2) => {
-                    let _ = queue.send(data["event"]["data"].clone());
-                }
-                _ => {}
-            }
-        }
-        Ok(())
     }
 
-    async fn auth_link(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<Value>) {
-        loop {
-            if let Ok(stream) = tokio::net::UnixStream::connect(AUTH_SOCKET).await {
-                while rx.try_recv().is_ok() {}
-                let (active, locked) = {
-                    let st = self.st();
-                    (st.active, st.locked)
+    fn on_auth(self: &Arc<Self>, msg: Value, queue: &mpsc::UnboundedSender<Value>) {
+        if let Some(id) = msg["id"].as_u64() {
+            if let Some(tx) = self.pending().remove(&id) {
+                let reply = match msg.get("error") {
+                    Some(e) => Err(e.as_str().unwrap_or_default().to_owned()),
+                    None => Ok(msg["result"].clone()),
                 };
-                self.tell_auth(json!({"type": "presence", "active": active}));
-                self.tell_auth(json!({"type": "locked", "locked": locked}));
-                let (read, mut write) = stream.into_split();
-                let mut lines = BufReader::new(read).lines();
-                loop {
-                    tokio::select! {
-                        line = lines.next_line() => {
-                            let Ok(Some(line)) = line else { break };
-                            let Ok(msg) = serde_json::from_str::<Value>(&line) else { break };
-                            let this = self.clone();
-                            match msg["type"].as_str() {
-                                Some("polkit") => {
-                                    let submit = msg["submit"] == true;
-                                    tokio::task::spawn_blocking(move || {
-                                        if let Err(e) = this.polkit_panel(submit) {
-                                            error!("polkit_panel failed: {e}");
-                                        }
-                                    });
-                                }
-                                Some("unlock") => {
-                                    tokio::task::spawn_blocking(move || {
-                                        if let Err(e) = this.unlock() {
-                                            error!("unlock failed: {e}");
-                                        }
-                                    });
-                                }
-                                _ => {}
-                            }
-                        }
-                        Some(msg) = rx.recv() => {
-                            if write.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
-                                break;
-                            }
+                let _ = tx.send(reply);
+            }
+            return;
+        }
+        let this = self.clone();
+        match msg["type"].as_str() {
+            Some("trigger") => self.on_trigger(&msg["trigger"]),
+            Some("cmd") => {
+                let _ = queue.send(msg["data"].clone());
+            }
+            Some("ha_connected") => self.reconnected(),
+            Some("polkit") => {
+                let submit = msg["submit"] == true;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = this.polkit_panel(submit) {
+                        error!("polkit_panel failed: {e}");
+                    }
+                });
+            }
+            Some("unlock") => {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = this.unlock() {
+                        error!("unlock failed: {e}");
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+
+    async fn auth_link(
+        self: Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<Value>,
+        queue: mpsc::UnboundedSender<Value>,
+    ) {
+        let mut warned = false;
+        loop {
+            let stream = match tokio::net::UnixStream::connect(AUTH_SOCKET).await {
+                Ok(s) => s,
+                Err(e) => {
+                    if !warned {
+                        warn!("{AUTH_SOCKET}: {e}; is ha-remote-auth running?");
+                    }
+                    warned = true;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+            };
+            warned = false;
+            while rx.try_recv().is_ok() {}
+            let (active, locked) = {
+                let st = self.st();
+                (st.active, st.locked)
+            };
+            let entities: Vec<&str> = self.actions.iter().map(|(e, _, _)| e.as_str()).collect();
+            self.tell_auth(json!({"type": "presence", "active": active}));
+            self.tell_auth(json!({"type": "locked", "locked": locked}));
+            self.tell_auth(json!({"type": "subscribe", "entities": entities}));
+            self.linked.store(true, Ordering::Relaxed);
+            info!("connected");
+            self.reconnected();
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break };
+                        let Ok(msg) = serde_json::from_str::<Value>(&line) else { break };
+                        self.on_auth(msg, &queue);
+                    }
+                    Some(msg) = rx.recv() => {
+                        if write.write_all(format!("{msg}\n").as_bytes()).await.is_err() {
+                            break;
                         }
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(10)).await;
+            self.linked.store(false, Ordering::Relaxed);
+            self.pending().clear();
+            warn!("disconnected from ha-remote-auth");
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 
@@ -1133,27 +1144,21 @@ impl Remote {
                     st.job_cancelled = false;
                 }
                 info!("{} finished: {result}", self.job_unit);
-                if let Some(ns) = &self.notify_service {
-                    self.service("notify", ns,
-                                 json!({"title": format!("{} job", self.name), "message": format!("Finished: {result}")}))
-                        .await?;
-                }
+                self.ha(json!({"notify": {"title": format!("{} job", self.name),
+                                          "message": format!("Finished: {result}")}}))
+                    .await?;
             }
             self.st().job_was_active = active;
         }
         if now() - self.st().job_started > 10.0 || active {
-            let r = self
-                .http
-                .get(format!("{}/api/states/{}", self.url, self.job_entity))
-                .send()
-                .await?;
-            let on = r.status().as_u16() < 400 && r.json::<Value>().await?["state"] == "on";
+            let on = self
+                .ha(json!({"get": {"entity_id": self.job_entity}}))
+                .await?
+                == "on";
             // While stopping, leave the toggle off instead of re-asserting it.
             if on != active && !(self.st().job_cancelled && active) {
                 self.st().last_run.insert(self.job_entity.clone(), now());
-                let verb = if active { "turn_on" } else { "turn_off" };
-                self.service("input_boolean", verb, json!({"entity_id": self.job_entity}))
-                    .await?;
+                self.toggle(&self.job_entity, active).await?;
             }
         }
         Ok(())
@@ -1207,7 +1212,7 @@ impl Remote {
             match self.poll_once(&mut slow).await {
                 Ok(()) => last_error = None,
                 Err(e) => {
-                    let err = describe(&e);
+                    let err = e.to_string();
                     if last_error.as_ref() != Some(&err) {
                         warn!("poll failed: {err}");
                     }
@@ -1241,26 +1246,11 @@ impl Remote {
         let (queue_tx, queue_rx) = mpsc::unbounded_channel();
         tokio::spawn(self.clone().poll());
         tokio::spawn(self.clone().commands(queue_rx));
-        tokio::spawn(self.clone().auth_link(to_auth));
         if self.dev.kbd.is_some() {
             tokio::spawn(self.clone().sync_nuphy());
         }
-        let mut delay = 1;
-        loop {
-            if let Err(e) = self.listen(&queue_tx, &mut delay).await {
-                exit_if_fatal(&e);
-                warn!("disconnected: {e}{}", tailscale_note().await);
-            }
-            tokio::time::sleep(Duration::from_secs(delay)).await;
-            delay = (delay * 2).min(60);
-        }
+        self.auth_link(to_auth, queue_tx).await;
     }
-}
-
-/// Never the request headers: they carry the token.
-fn describe(e: &ha_remote::Error) -> String {
-    e.downcast_ref::<reqwest::Error>()
-        .map_or_else(|| e.to_string(), http_error)
 }
 
 #[derive(Clone, Copy)]

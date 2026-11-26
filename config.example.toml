@@ -10,7 +10,5 @@ hwmon = "macsmc_hwmon"
 
 [ha]
 url = "https://homeassistant.example.ts.net"
-# notify service for the phone (Settings > Companion app), without the "notify." prefix.
-notify_service = "mobile_app_phone"
 # Optional: used by ha-remote-setup for the leave automation.
 person = "person.me"
