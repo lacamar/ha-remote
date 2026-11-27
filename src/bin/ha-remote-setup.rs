@@ -91,10 +91,7 @@ impl Setup {
             return Ok(vec![]);
         }
         let mut ws = Ws::connect(&self.url, false).await?;
-        ws.recv_some().await?;
-        ws.send(&json!({"type": "auth", "access_token": self.token}))
-            .await?;
-        ws.recv_some().await?;
+        ws.auth(&self.token).await?;
         let mut results = vec![];
         for (i, command) in commands.iter().enumerate() {
             let mut msg = json!({"id": i + 1});
@@ -417,6 +414,43 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    fn setup(url: String) -> Setup {
+        Setup {
+            url,
+            prefix: "mba".into(),
+            name: "MBA".into(),
+            person: None,
+            token: String::new(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_reports_rejected_token() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = server.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let send = |v: Value| Message::text(v.to_string());
+            ws.send(send(json!({"type": "auth_required"})))
+                .await
+                .unwrap();
+            ws.next().await;
+            ws.send(send(json!({"type": "auth_invalid"})))
+                .await
+                .unwrap();
+            ws.next().await;
+        });
+        let err = setup(format!("http://127.0.0.1:{port}"))
+            .ws(&[json!({"type": "ping"})])
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "HA rejected the token");
+    }
 
     #[test]
     fn payloads() {
@@ -424,14 +458,7 @@ mod tests {
             event("screen", "level", Some("brightness")),
             json!([{"event": "ha_remote_cmd", "event_data": {"target": "screen", "cmd": "level", "brightness": "{{ brightness }}"}}])
         );
-        let s = Setup {
-            url: String::new(),
-            prefix: "mba".into(),
-            name: "MBA".into(),
-            person: None,
-            token: String::new(),
-            http: reqwest::Client::new(),
-        };
+        let s = setup(String::new());
         let light = s.light("screen");
         assert_eq!(
             light["state"],
