@@ -1,4 +1,4 @@
-%global tag 0.4.2
+%global tag 0.4.3
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,11 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Nov 27 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.3-1
+- cargo update bumped the 21 listed crates in Cargo.lock
+- just lint and just test pass
+- committed 0d41958
+
 * Fri Nov 27 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.2-1
 - ha-remote-setup Setup::ws now uses Ws::auth so a rejected token fails with 'HA rejected the token'
 - added fake-websocket test
