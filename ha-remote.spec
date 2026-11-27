@@ -1,4 +1,4 @@
-%global tag 0.4.1
+%global tag 0.4.2
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Nov 27 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.2-1
+- ha-remote-setup Setup::ws now uses Ws::auth so a rejected token fails with 'HA rejected the token'
+- added fake-websocket test
+
 * Wed Nov 11 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.1-1
 - Verify pkexec binary and asker uid
 - Reject approve from Deny event
