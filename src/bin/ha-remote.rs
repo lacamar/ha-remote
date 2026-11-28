@@ -1351,10 +1351,10 @@ mod tests {
         RAN.with_borrow_mut(|ran| {
             let ran = ran.as_mut()?;
             let line = cmd.join(" ");
-            let stdout = if line == "noctalia msg status" {
-                br#"{"locked": true}"#.to_vec()
-            } else {
-                Vec::new()
+            let stdout = match line.as_str() {
+                "noctalia msg status" => br#"{"locked": true}"#.to_vec(),
+                "playerctl -l" => b"spotify\nmpv\n".to_vec(),
+                _ => Vec::new(),
             };
             ran.push(line);
             Some(Ok(Output {
@@ -1411,6 +1411,8 @@ mod tests {
     #[test]
     fn session_unlocks_only_on_unlock() {
         let mut remote = remote();
+        let (tx, mut to_auth) = mpsc::unbounded_channel();
+        remote.to_auth = tx;
         for cmd in [
             None,
             Some(""),
@@ -1426,12 +1428,19 @@ mod tests {
                 "{cmd:?}"
             );
             assert!(remote.st().screen_off, "{cmd:?}");
+            assert!(remote.st().unlocking_until.is_none(), "{cmd:?}");
+            assert!(to_auth.try_recv().is_err(), "{cmd:?}");
         }
         assert_eq!(
             ran(&remote, Some("session"), Some("unlock"), None),
             (true, UNLOCK.map(String::from).to_vec())
         );
         assert!(!remote.st().screen_off);
+        assert!(remote.st().unlocking_until.is_some());
+        assert_eq!(
+            to_auth.try_recv().ok(),
+            Some(json!({"type": "hold", "s": UNLOCK_HOLD_S.as_secs()}))
+        );
         remote.dev.kbd = None;
         assert_eq!(
             ran(&remote, Some("session"), Some("lock"), None),
@@ -1476,7 +1485,14 @@ mod tests {
         );
         assert_eq!(
             ran(&remote, Some("music"), Some("off"), None),
-            (true, vec!["playerctl -l".into()])
+            (
+                true,
+                vec![
+                    "playerctl -l".into(),
+                    "playerctl -p spotify pause".into(),
+                    "playerctl -p mpv pause".into()
+                ]
+            )
         );
     }
 
@@ -1534,6 +1550,57 @@ mod tests {
             ran(&remote, Some("keyboard"), Some("on"), Some(20)),
             (true, vec![])
         );
+    }
+
+    #[test]
+    fn on_restores_last_level_only_when_dark() {
+        let dir = std::env::temp_dir().join(format!("ha-remote-test-{}", std::process::id()));
+        let (screen, kbd) = (dir.join("panel"), dir.join("kbd_backlight"));
+        let mut remote = remote();
+        remote.dev.screen = Some(screen.clone());
+        remote.dev.kbd = Some(kbd.clone());
+        {
+            let mut st = remote.st();
+            st.screen_level = 40;
+            st.kbd_level = 25;
+        }
+        let light = |brightness: &str| {
+            for dev in [&screen, &kbd] {
+                std::fs::create_dir_all(dev).unwrap();
+                std::fs::write(dev.join("max_brightness"), "200").unwrap();
+                std::fs::write(dev.join("brightness"), brightness).unwrap();
+            }
+        };
+        let power_on = || String::from("niri msg action power-on-monitors");
+        light("60");
+        assert_eq!(
+            ran(&remote, Some("screen"), Some("on"), None),
+            (true, vec![power_on()])
+        );
+        assert_eq!(
+            ran(&remote, Some("keyboard"), Some("on"), None),
+            (true, vec![])
+        );
+        assert_eq!(
+            ran(&remote, Some("screen"), Some("on"), Some(80)),
+            (
+                true,
+                vec![power_on(), "brightnessctl -d panel set 80%".into()]
+            )
+        );
+        light("0");
+        assert_eq!(
+            ran(&remote, Some("screen"), Some("on"), None),
+            (
+                true,
+                vec![power_on(), "brightnessctl -d panel set 40%".into()]
+            )
+        );
+        assert_eq!(
+            ran(&remote, Some("keyboard"), Some("on"), None),
+            (true, vec!["noctalia msg keyboard-backlight-set 25".into()])
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
