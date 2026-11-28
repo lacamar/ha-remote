@@ -360,7 +360,7 @@ struct Config {
     user: String,
     device_name: Option<String>,
     prefix: Option<String>,
-    timeout_s: Option<toml::Value>,
+    timeout_s: Option<f64>,
     #[serde(default)]
     policy: Policy,
 }
@@ -555,13 +555,6 @@ struct Auth {
 impl Auth {
     fn new(cfg: Config) -> Auth {
         let policy = cfg.policy;
-        let timeout = match &cfg.timeout_s {
-            None => 60.0,
-            Some(v) => v
-                .as_float()
-                .or_else(|| v.as_integer().map(|i| i as f64))
-                .unwrap_or_else(|| fatal("timeout_s must be a number")),
-        };
         let http = ha_remote::http_client(&cfg.token, Some(Duration::from_secs(10)), None);
         Auth {
             url: cfg.url.trim_end_matches('/').to_owned(),
@@ -574,7 +567,7 @@ impl Auth {
             prefix: ha_remote::prefix(cfg.prefix.as_deref()),
             user_entities: RefCell::default(),
             user_subs: Cell::new(None),
-            timeout: Duration::from_secs_f64(timeout.max(0.0)),
+            timeout: Duration::from_secs_f64(cfg.timeout_s.unwrap_or(60.0).max(0.0)),
             tap: policy
                 .tap
                 .unwrap_or_else(|| ["sudo", "polkit", "lockscreen"].map(String::from).into())
@@ -1464,11 +1457,14 @@ mod tests {
     use tokio::task::LocalSet;
     use tokio_tungstenite::tungstenite::Message;
 
-    fn auth(extra: &str) -> Auth {
-        let cfg = format!(
+    fn config(extra: &str) -> Result<Config> {
+        Ok(toml::from_str(&format!(
             "url = \"\"\ntoken = \"\"\nnotify_service = \"\"\napprover_user_id = \"\"\nuser = \"root\"\n{extra}"
-        );
-        let a = Auth::new(toml::from_str(&cfg).unwrap());
+        ))?)
+    }
+
+    fn auth(extra: &str) -> Auth {
+        let a = Auth::new(config(extra).unwrap());
         a.stale.take();
         a
     }
@@ -1937,6 +1933,15 @@ mod tests {
             assert_eq!(read(), case["disabled"], "{name} disabled");
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn timeout_s() {
+        assert_eq!(auth("").timeout, Duration::from_secs(60));
+        assert_eq!(auth("timeout_s = 5").timeout, Duration::from_secs(5));
+        assert_eq!(auth("timeout_s = 1.5").timeout, Duration::from_millis(1500));
+        assert_eq!(auth("timeout_s = -1").timeout, Duration::ZERO);
+        assert!(config("timeout_s = \"5\"").is_err());
     }
 
     #[test]
