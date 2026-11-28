@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ha_remote::{
     AUTH_SOCKET, Config, Result, error, info, load_config, py_round, run_timeout, utc_now_iso, warn,
@@ -23,23 +23,12 @@ use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notification_v1::{
 };
 use wayland_protocols::ext::idle_notify::v1::client::ext_idle_notifier_v1::ExtIdleNotifierV1;
 
-const COOLDOWN_S: f64 = 5.0;
+const COOLDOWN_S: Duration = Duration::from_secs(5);
 const POLL_S: Duration = Duration::from_secs(5);
-const CONFIRM_WINDOW_S: f64 = 20.0;
+const CONFIRM_WINDOW_S: Duration = Duration::from_secs(20);
 const IDLE_AFTER_MS: u32 = 120_000;
-const UNLOCK_HOLD_S: f64 = 20.0;
+const UNLOCK_HOLD_S: Duration = Duration::from_secs(20);
 const EPOCH: &str = "1970-01-01T00:00:00+00:00";
-
-/// `time.monotonic()`: CLOCK_MONOTONIC seconds, so a zero start means "long ago".
-fn now() -> f64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid, writable timespec.
-    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
-}
 
 fn sleep_s(s: f64) {
     std::thread::sleep(Duration::from_secs_f64(s));
@@ -306,13 +295,13 @@ struct Devices {
 
 struct State {
     busy: HashSet<String>,
-    last_run: HashMap<String, f64>,
-    armed_at: f64,
-    job_started: f64,
+    last_run: HashMap<String, Instant>,
+    armed_at: Option<Instant>,
+    job_started: Option<Instant>,
     job_was_active: bool,
     job_cancelled: bool,
     screen_off: bool,
-    unlocking_until: f64,
+    unlocking_until: Option<Instant>,
     screen_level: i64,
     kbd_level: i64,
     active: bool,
@@ -343,7 +332,7 @@ struct Remote {
     hwmon: String,
     locked_entity: String,
     job_entity: String,
-    actions: Vec<(String, Action, f64)>,
+    actions: Vec<(String, Action, Duration)>,
     dev: Devices,
     st: Mutex<State>,
     sent: Mutex<HashMap<String, Value>>,
@@ -368,8 +357,16 @@ impl Remote {
             locked_entity: e("binary_sensor", "locked"),
             actions: vec![
                 (e("input_boolean", "suspend"), Action::Suspend, COOLDOWN_S),
-                (e("input_boolean", "power_off"), Action::PowerOff, 1.0),
-                (e("input_boolean", "next_track"), Action::NextTrack, 1.0),
+                (
+                    e("input_boolean", "power_off"),
+                    Action::PowerOff,
+                    Duration::from_secs(1),
+                ),
+                (
+                    e("input_boolean", "next_track"),
+                    Action::NextTrack,
+                    Duration::from_secs(1),
+                ),
                 (job_entity.clone(), Action::StartJob, COOLDOWN_S),
             ],
             job_entity,
@@ -382,12 +379,12 @@ impl Remote {
             st: Mutex::new(State {
                 busy: HashSet::new(),
                 last_run: HashMap::new(),
-                armed_at: -CONFIRM_WINDOW_S,
-                job_started: 0.0,
+                armed_at: None,
+                job_started: None,
                 job_was_active: false,
                 job_cancelled: false,
                 screen_off: false,
-                unlocking_until: 0.0,
+                unlocking_until: None,
                 screen_level: 70,
                 kbd_level: 50,
                 active: true,
@@ -509,14 +506,12 @@ impl Remote {
             return Ok(());
         }
         info!("unlock: submitting the lock screen for phone approval");
-        // Our own keystrokes must not count as someone at the keyboard.
-        self.tell_auth(json!({"type": "hold", "s": UNLOCK_HOLD_S as i64}));
-        self.st().unlocking_until = now() + UNLOCK_HOLD_S;
+        self.tell_auth(json!({"type": "hold", "s": UNLOCK_HOLD_S.as_secs()}));
+        self.st().unlocking_until = Some(Instant::now() + UNLOCK_HOLD_S);
         self.poll_now.notify_one();
         run(&["niri", "msg", "action", "power-on-monitors"])?;
         self.st().screen_off = false;
         sleep_s(0.5);
-        // Unlocked meanwhile: the keystrokes would land in the focused window.
         if noctalia_status()?["locked"] != true {
             return Ok(());
         }
@@ -542,12 +537,11 @@ impl Remote {
     }
 
     fn power_off(&self) -> Result<()> {
-        let t = now();
         let armed = {
             let mut st = self.st();
-            let fresh = t - st.armed_at > CONFIRM_WINDOW_S;
+            let fresh = st.armed_at.is_none_or(|t| t.elapsed() > CONFIRM_WINDOW_S);
             if fresh {
-                st.armed_at = t;
+                st.armed_at = Some(Instant::now());
             }
             fresh
         };
@@ -555,7 +549,10 @@ impl Remote {
             info!("power off armed");
             return self.notify(
                 &format!("{} power off", self.name),
-                &format!("Press again within {CONFIRM_WINDOW_S} s to power off."),
+                &format!(
+                    "Press again within {} s to power off.",
+                    CONFIRM_WINDOW_S.as_secs()
+                ),
             );
         }
         info!("powering off");
@@ -597,7 +594,7 @@ impl Remote {
         info!("starting {}", self.job_unit);
         {
             let mut st = self.st();
-            st.job_started = now();
+            st.job_started = Some(Instant::now());
             st.job_was_active = true;
         }
         run(&["systemctl", "--user", "start", "--no-block", &self.job_unit])?;
@@ -851,10 +848,12 @@ impl Remote {
         }
         let ready = {
             let mut st = self.st();
-            let last = st.last_run.get(&entity_id).copied().unwrap_or(-cooldown);
-            let ready = now() - last >= cooldown;
+            let ready = st
+                .last_run
+                .get(&entity_id)
+                .is_none_or(|t| t.elapsed() >= cooldown);
             if ready {
-                st.last_run.insert(entity_id.clone(), now());
+                st.last_run.insert(entity_id.clone(), Instant::now());
             }
             ready
         };
@@ -1057,10 +1056,9 @@ impl Remote {
         };
         let (name, p) = (&self.name, &self.prefix);
         let on_off = |b: bool| if b { "on" } else { "off" };
-        // device_class lock: on = unlocked
         self.post_state(&self.locked_entity, json!(on_off(!s.locked)),
             json!({"friendly_name": format!("{name} locked"), "device_class": "lock", "icon": "mdi:monitor-lock",
-                   "unlocking": s.locked && now() < unlocking_until}))
+                   "unlocking": s.locked && unlocking_until.is_some_and(|t| Instant::now() < t)}))
             .await?;
         let idle = self.idle.load(Ordering::Relaxed);
         self.post_state(
@@ -1123,7 +1121,7 @@ impl Remote {
             let st = self.st();
             (st.job_was_active, st.job_started)
         };
-        if active != was && now() - started > 10.0 {
+        if active != was && started.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
             if was {
                 let out = run_timeout(
                     &[
@@ -1153,14 +1151,20 @@ impl Remote {
             }
             self.st().job_was_active = active;
         }
-        if now() - self.st().job_started > 10.0 || active {
+        if self
+            .st()
+            .job_started
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(10))
+            || active
+        {
             let on = self
                 .ha(json!({"get": {"entity_id": self.job_entity}}))
                 .await?
                 == "on";
-            // While stopping, leave the toggle off instead of re-asserting it.
             if on != active && !(self.st().job_cancelled && active) {
-                self.st().last_run.insert(self.job_entity.clone(), now());
+                self.st()
+                    .last_run
+                    .insert(self.job_entity.clone(), Instant::now());
                 self.toggle(&self.job_entity, active).await?;
             }
         }
@@ -1169,11 +1173,11 @@ impl Remote {
 
     async fn sync_nuphy(self: Arc<Self>) {
         let (mut pushed, mut tried): (Option<i64>, Option<i64>) = (None, None);
-        let mut tried_at = 0.0;
+        let mut tried_at = Instant::now();
         loop {
             let level = percent(self.dev.kbd.as_deref());
-            if level != pushed && (level != tried || now() - tried_at > 10.0) {
-                (tried, tried_at) = (level, now());
+            if level != pushed && (level != tried || tried_at.elapsed() > Duration::from_secs(10)) {
+                (tried, tried_at) = (level, Instant::now());
                 if tokio::task::spawn_blocking(move || nuphy_set(level))
                     .await
                     .unwrap_or(false)
@@ -1185,10 +1189,10 @@ impl Remote {
         }
     }
 
-    async fn poll_once(self: &Arc<Self>, slow: &mut f64) -> Result<()> {
+    async fn poll_once(self: &Arc<Self>, slow: &mut Option<Instant>) -> Result<()> {
         let s = self.publish().await?;
-        if now() - *slow > 30.0 {
-            *slow = now();
+        if slow.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            *slow = Some(Instant::now());
             let (name, p) = (&self.name, &self.prefix);
             self.post_state(
                 &format!("sensor.{p}_power"),
@@ -1209,7 +1213,7 @@ impl Remote {
     }
 
     async fn poll(self: Arc<Self>) {
-        let mut slow = 0.0;
+        let mut slow = None;
         let mut last_error: Option<String> = None;
         loop {
             match self.poll_once(&mut slow).await {
@@ -1530,6 +1534,38 @@ mod tests {
             ran(&remote, Some("keyboard"), Some("on"), Some(20)),
             (true, vec![])
         );
+    }
+
+    #[test]
+    fn power_off_needs_a_second_press() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _rt = rt.enter();
+        let remote = remote();
+        let press = || {
+            RAN.set(Some(Vec::new()));
+            let _ = remote.power_off();
+            RAN.take().unwrap_or_default()
+        };
+        assert_eq!(press(), Vec::<String>::new());
+        assert_eq!(press(), ["systemctl poweroff"]);
+        remote.st().armed_at = Instant::now().checked_sub(CONFIRM_WINDOW_S * 2);
+        assert_eq!(press(), Vec::<String>::new());
+        assert_eq!(press(), ["systemctl poweroff"]);
+    }
+
+    #[test]
+    fn job_toggle_waits_after_start() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let remote = remote();
+        let asks_ha = || {
+            rt.block_on(remote.mirror_job(false))
+                .is_err_and(|e| e.to_string() == "ha-remote-auth is not running")
+        };
+        assert!(asks_ha());
+        remote.st().job_started = Some(Instant::now());
+        assert!(!asks_ha());
+        remote.st().job_started = Instant::now().checked_sub(Duration::from_secs(11));
+        assert!(asks_ha());
     }
 
     fn run_blocking(cmd: &'static [&'static str]) -> io::Result<Output> {
