@@ -1,4 +1,4 @@
-%global tag 0.4.3
+%global tag 0.4.4
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,12 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.4-1
+- run() errors on non-zero exit (stderr tail)
+- lock() re-checks noctalia locked before power-off
+- failed suspend/poweroff restores last_seen
+- test added
+
 * Fri Nov 27 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.3-1
 - cargo update bumped the 21 listed crates in Cargo.lock
 - just lint and just test pass
