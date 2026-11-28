@@ -82,6 +82,10 @@ fn percent(device: Option<&Path>) -> Option<i64> {
 }
 
 fn run_any(cmd: &[&str]) -> io::Result<Output> {
+    #[cfg(test)]
+    if let Some(out) = tests::fake_run(cmd) {
+        return out;
+    }
     Handle::current().block_on(run_timeout(cmd, Duration::from_secs(10)))
 }
 
@@ -1355,6 +1359,191 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ha_remote::HaConfig;
+    use std::cell::RefCell;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    thread_local! {
+        static RAN: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn fake_run(cmd: &[&str]) -> Option<io::Result<Output>> {
+        RAN.with_borrow_mut(|ran| {
+            let ran = ran.as_mut()?;
+            let line = cmd.join(" ");
+            let stdout = if line == "noctalia msg status" {
+                br#"{"locked": true}"#.to_vec()
+            } else {
+                Vec::new()
+            };
+            ran.push(line);
+            Some(Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout,
+                stderr: Vec::new(),
+            }))
+        })
+    }
+
+    fn remote() -> Remote {
+        let cfg = Config {
+            prefix: Some("t".into()),
+            device_name: None,
+            player: "spotify".into(),
+            job_unit: String::new(),
+            hwmon: String::new(),
+            ha: HaConfig {
+                url: String::new(),
+                person: None,
+            },
+        };
+        let mut remote = Remote::new(&cfg, mpsc::unbounded_channel().0);
+        remote.dev = Devices {
+            screen: Some("/nonexistent/backlight/panel".into()),
+            kbd: Some("/nonexistent/leds/kbd_backlight".into()),
+            battery: None,
+            ac: None,
+        };
+        remote
+    }
+
+    fn ran(
+        remote: &Remote,
+        target: Option<&str>,
+        cmd: Option<&str>,
+        pct: Option<i64>,
+    ) -> (bool, Vec<String>) {
+        RAN.set(Some(Vec::new()));
+        let ok = remote.command(target, cmd, pct).is_ok();
+        let ran = RAN.take().unwrap_or_default();
+        let ran = ran
+            .into_iter()
+            .filter(|c| c != "noctalia msg status")
+            .collect();
+        (ok, ran)
+    }
+
+    const UNLOCK: [&str; 2] = [
+        "niri msg action power-on-monitors",
+        "wtype -M ctrl a -m ctrl -k BackSpace -k Return",
+    ];
+
+    #[test]
+    fn session_unlocks_for_every_cmd_but_lock() {
+        let mut remote = remote();
+        for cmd in [None, Some("on"), Some("unlock"), Some("off"), Some("lokc")] {
+            remote.st().screen_off = true;
+            assert_eq!(
+                ran(&remote, Some("session"), cmd, None),
+                (true, UNLOCK.map(String::from).to_vec()),
+                "{cmd:?}"
+            );
+            assert!(!remote.st().screen_off, "{cmd:?}");
+        }
+        remote.dev.kbd = None;
+        assert_eq!(
+            ran(&remote, Some("session"), Some("lock"), None),
+            (true, vec!["niri msg action power-off-monitors".into()])
+        );
+        assert!(remote.st().screen_off);
+    }
+
+    #[test]
+    fn unknown_target_runs_nothing() {
+        let remote = remote();
+        for target in [None, Some(""), Some("sesion"), Some("Session")] {
+            for cmd in [None, Some("on"), Some("unlock"), Some("lock")] {
+                assert_eq!(
+                    ran(&remote, target, cmd, Some(50)),
+                    (true, vec![]),
+                    "{target:?} {cmd:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn music_commands() {
+        let remote = remote();
+        let (ok, cmds) = ran(&remote, Some("music"), Some("level"), None);
+        assert!(!ok);
+        assert!(cmds.is_empty(), "{cmds:?}");
+        assert_eq!(
+            ran(&remote, Some("music"), Some("level"), Some(40)),
+            (
+                true,
+                vec![
+                    "playerctl -p spotify volume 0.40".into(),
+                    "playerctl -p spotify play".into()
+                ]
+            )
+        );
+        assert_eq!(
+            ran(&remote, Some("music"), Some("on"), Some(40)),
+            (true, vec!["playerctl -p spotify play".into()])
+        );
+        assert_eq!(
+            ran(&remote, Some("music"), Some("off"), None),
+            (true, vec!["playerctl -l".into()])
+        );
+    }
+
+    #[test]
+    fn screen_on_off() {
+        let remote = remote();
+        assert_eq!(
+            ran(&remote, Some("screen"), Some("off"), None),
+            (true, vec!["niri msg action power-off-monitors".into()])
+        );
+        assert!(remote.st().screen_off);
+        remote.st().screen_level = 55;
+        assert_eq!(
+            ran(&remote, Some("screen"), Some("on"), None),
+            (
+                true,
+                vec![
+                    "niri msg action power-on-monitors".into(),
+                    "brightnessctl -d panel set 55%".into()
+                ]
+            )
+        );
+        assert!(!remote.st().screen_off);
+        assert_eq!(
+            ran(&remote, Some("screen"), None, Some(150)),
+            (
+                true,
+                vec![
+                    "niri msg action power-on-monitors".into(),
+                    "brightnessctl -d panel set 100%".into()
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn keyboard_levels() {
+        let mut remote = remote();
+        let set = |pct: &str| vec![format!("noctalia msg keyboard-backlight-set {pct}")];
+        assert_eq!(
+            ran(&remote, Some("keyboard"), Some("off"), None),
+            (true, set("0"))
+        );
+        assert_eq!(
+            ran(&remote, Some("keyboard"), Some("on"), None),
+            (true, set("50"))
+        );
+        assert_eq!(
+            ran(&remote, Some("keyboard"), None, Some(20)),
+            (true, set("20"))
+        );
+        assert!(!remote.st().screen_off);
+        remote.dev.kbd = None;
+        assert_eq!(
+            ran(&remote, Some("keyboard"), Some("on"), Some(20)),
+            (true, vec![])
+        );
+    }
 
     fn run_blocking(cmd: &'static [&'static str]) -> io::Result<Output> {
         let rt = tokio::runtime::Runtime::new().unwrap();
