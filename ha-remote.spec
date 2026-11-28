@@ -1,4 +1,4 @@
-%global tag 0.4.4
+%global tag 0.4.5
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.5-1
+- Bumped Cargo.toml/Cargo.lock to spec tag 0.4.4, added test asserting CARGO_PKG_VERSION equals spec %
+
 * Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.4-1
 - run() errors on non-zero exit (stderr tail)
 - lock() re-checks noctalia locked before power-off
