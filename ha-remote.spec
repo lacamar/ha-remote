@@ -1,4 +1,4 @@
-%global tag 0.4.5
+%global tag 0.4.6
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,12 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.6-1
+- Lowercase configured entity prefix
+- Unlock session only on explicit unlock
+- Drop Python-parity shims
+- Spec tag is the only version
+
 * Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.5-1
 - Bumped Cargo.toml/Cargo.lock to spec tag 0.4.4, added test asserting CARGO_PKG_VERSION equals spec %
 
