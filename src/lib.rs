@@ -109,13 +109,12 @@ pub fn short_hostname() -> String {
     hostname().split('.').next().unwrap_or_default().to_owned()
 }
 
-/// Entity id prefix: the configured one, else the short hostname.
 pub fn prefix(configured: Option<&str>) -> String {
     let raw = match configured {
         Some(p) if !p.is_empty() => p.to_owned(),
-        _ => short_hostname().to_lowercase(),
+        _ => short_hostname(),
     };
-    slug(&raw)
+    slug(&raw.to_lowercase())
 }
 
 impl Config {
@@ -331,6 +330,12 @@ mod tests {
         assert_eq!(slug("My-Laptop"), "y_aptop");
         assert_eq!(slug("--mba13--"), "mba13");
         assert_eq!(slug("a..b"), "a_b");
+    }
+
+    #[test]
+    fn configured_prefix_is_lowercased() {
+        assert_eq!(prefix(Some("Laptop")), "laptop");
+        assert_eq!(prefix(Some("My-Lap")), "my_lap");
     }
 
     #[test]
