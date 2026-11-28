@@ -81,12 +81,28 @@ fn percent(device: Option<&Path>) -> Option<i64> {
     (top != 0).then(|| py_round(cur as f64 * 100.0 / top as f64))
 }
 
-fn run(cmd: &[&str]) -> io::Result<Output> {
+fn run_any(cmd: &[&str]) -> io::Result<Output> {
     Handle::current().block_on(run_timeout(cmd, Duration::from_secs(10)))
 }
 
+fn run(cmd: &[&str]) -> io::Result<Output> {
+    let out = run_any(cmd)?;
+    if out.status.success() {
+        return Ok(out);
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let tail: Vec<&str> = stderr.trim().lines().rev().take(3).collect();
+    let tail: Vec<&str> = tail.into_iter().rev().collect();
+    Err(io::Error::other(format!(
+        "{} failed ({}): {}",
+        cmd.join(" "),
+        out.status,
+        tail.join(" | ")
+    )))
+}
+
 fn stdout(cmd: &[&str]) -> io::Result<String> {
-    run(cmd).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    run_any(cmd).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
 fn noctalia_status() -> Result<Value> {
@@ -497,8 +513,10 @@ impl Remote {
         } else {
             info!("locking");
             run(&["noctalia", "msg", "session", "lock"])?;
-            // Give the lock surface time to map before DPMS off.
             sleep_s(1.5);
+            if !truthy(noctalia_status()?.get("locked")) {
+                return Err("noctalia did not lock: screen left on".into());
+            }
         }
         run(&["niri", "msg", "action", "power-off-monitors"])?;
         self.st().screen_off = true;
@@ -540,8 +558,7 @@ impl Remote {
     fn suspend(&self) -> Result<()> {
         info!("suspending");
         self.say_offline();
-        run(&["systemctl", "suspend"])?;
-        Ok(())
+        self.unless_failed(run(&["systemctl", "suspend"]))
     }
 
     fn power_off(&self) -> Result<()> {
@@ -563,8 +580,14 @@ impl Remote {
         }
         info!("powering off");
         self.say_offline();
-        run(&["systemctl", "poweroff"])?;
-        Ok(())
+        self.unless_failed(run(&["systemctl", "poweroff"]))
+    }
+
+    fn unless_failed(&self, result: io::Result<Output>) -> Result<()> {
+        if result.is_err() {
+            self.say_last_seen(json!(utc_now_iso()));
+        }
+        result.map(drop).map_err(Into::into)
     }
 
     fn next_track(&self) -> Result<()> {
@@ -573,9 +596,8 @@ impl Remote {
     }
 
     fn pause_music(&self) -> Result<()> {
-        // playerctl -a stops at the first player that errors.
         for player in stdout(&["playerctl", "-l"])?.split_whitespace() {
-            run(&["playerctl", "-p", player, "pause"])?;
+            run_any(&["playerctl", "-p", player, "pause"])?;
         }
         Ok(())
     }
@@ -793,13 +815,15 @@ impl Remote {
     }
 
     fn say_offline(&self) {
+        self.say_last_seen(json!(EPOCH));
+    }
+
+    fn say_last_seen(&self, when: Value) {
         let entity = format!("sensor.{}_last_seen", self.prefix);
-        if let Err(e) = self.block_on_ha(self.post_state(
-            &entity,
-            json!(EPOCH),
-            json!({"device_class": "timestamp"}),
-        )) {
-            warn!("offline notice failed: {e}");
+        if let Err(e) =
+            self.block_on_ha(self.post_state(&entity, when, json!({"device_class": "timestamp"})))
+        {
+            warn!("last seen notice failed: {e}");
         }
     }
 
@@ -1331,6 +1355,21 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_blocking(cmd: &'static [&'static str]) -> io::Result<Output> {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async { tokio::task::spawn_blocking(|| run(cmd)).await.unwrap() })
+    }
+
+    #[test]
+    fn run_fails_on_nonzero_exit() {
+        assert!(run_blocking(&["true"]).is_ok());
+        let err = run_blocking(&["sh", "-c", "echo one >&2; echo lock refused >&2; exit 3"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exit status: 3"), "{err}");
+        assert!(err.ends_with("one | lock refused"), "{err}");
+    }
 
     #[test]
     fn levels() {
