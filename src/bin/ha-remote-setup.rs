@@ -19,27 +19,6 @@ struct Setup {
     http: reqwest::Client,
 }
 
-/// Python's `print()` of a JSON value; dicts and lists print as JSON, not repr.
-fn py(v: &Value) -> String {
-    match v {
-        Value::Null => "None".into(),
-        Value::Bool(true) => "True".into(),
-        Value::Bool(false) => "False".into(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn or_empty(v: &Value) -> String {
-    match v {
-        Value::Null | Value::Bool(false) => String::new(),
-        Value::String(s) if s.is_empty() => String::new(),
-        Value::Object(m) if m.is_empty() => String::new(),
-        Value::Array(a) if a.is_empty() => String::new(),
-        other => py(other),
-    }
-}
-
 fn event(target: &str, cmd: &str, key: Option<&str>) -> Value {
     let mut data = json!({"target": target, "cmd": cmd});
     if let Some(key) = key {
@@ -83,7 +62,7 @@ impl Setup {
         let v = self
             .call("GET", &format!("/api/states/{entity_id}"), None)
             .await?;
-        Ok(!or_empty(&v["entity_id"]).is_empty())
+        Ok(v["entity_id"].is_string())
     }
 
     async fn ws(&self, commands: &[Value]) -> Result<Vec<Value>> {
@@ -139,11 +118,7 @@ impl Setup {
         let result = self
             .flow("template", &[json!({"next_step_id": kind}), data])
             .await?;
-        println!(
-            "{entity_id} {} {}",
-            py(&result["type"]),
-            or_empty(&result["errors"])
-        );
+        println!("{entity_id} {} {}", result["type"], result["errors"]);
         Ok(())
     }
 
@@ -158,9 +133,9 @@ impl Setup {
             let status = if result["success"].as_bool() == Some(true) {
                 "created".into()
             } else {
-                py(&result["error"])
+                result["error"].to_string()
             };
-            println!("{} {status}", py(&command["name"]));
+            println!("{} {status}", command["name"]);
         }
         Ok(())
     }
@@ -233,7 +208,7 @@ impl Setup {
             .collect();
         for (command, result) in updates.iter().zip(self.ws(&updates).await?) {
             if result["success"].as_bool() != Some(true) {
-                println!("{} {}", py(&command["entity_id"]), py(&result["error"]));
+                println!("{} {}", command["entity_id"], result["error"]);
             }
         }
         Ok(())
@@ -257,7 +232,7 @@ impl Setup {
             "actions": [{"action": "lock.lock", "target": {"entity_id": lock}}]})),
             )
             .await?;
-        println!("{key} {}", py(&result));
+        println!("{key} {result}");
         Ok(())
     }
 
@@ -274,7 +249,12 @@ impl Setup {
             .ok_or_else(|| format!("homekit entries: {v}"))?;
         Ok(entries
             .iter()
-            .map(|x| (py(&x["entry_id"]), py(&x["title"])))
+            .map(|x| {
+                (
+                    x["entry_id"].as_str().unwrap_or_default().to_owned(),
+                    x["title"].as_str().unwrap_or_default().to_owned(),
+                )
+            })
             .collect())
     }
 
@@ -313,7 +293,9 @@ impl Setup {
         let state = self
             .call("GET", &format!("/api/states/{lock}"), None)
             .await?;
-        let name = py(&state["attributes"]["friendly_name"]);
+        let name = state["attributes"]["friendly_name"]
+            .as_str()
+            .unwrap_or_default();
         for (entry_id, title) in self.homekit_entries().await? {
             if !before.iter().any(|(id, _)| *id == entry_id)
                 && (entry_id == bridge || !title.starts_with(&format!("{name}:")))
@@ -368,7 +350,7 @@ impl Setup {
             {"type": "entities", "title": "Controls", "entities": controls},
             {"type": "entities", "title": "Status", "entities": status}]});
         let saved = self.ws(&[json!({"type": "lovelace/config/save", "url_path": path, "config": {"views": [view]}})]).await?;
-        println!("dashboard {}", py(&saved[0]["success"]));
+        println!("dashboard {}", saved[0]["success"]);
         Ok(())
     }
 }
@@ -450,6 +432,36 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.to_string(), "HA rejected the token");
+    }
+
+    #[tokio::test]
+    async fn exists_needs_an_entity_id_string() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let replies = [
+            ("200 OK", r#"{"entity_id": "lock.mba_session"}"#),
+            ("200 OK", r#"{"entity_id": ""}"#),
+            ("200 OK", r#"{"entity_id": null}"#),
+            ("404 Not Found", r#"{"message": "Entity not found."}"#),
+        ];
+        tokio::spawn(async move {
+            for (status, body) in replies {
+                let (mut tcp, _) = server.accept().await.unwrap();
+                let _ = tcp.read(&mut [0; 4096]).await.unwrap();
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                tcp.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let s = setup(format!("http://127.0.0.1:{port}"));
+        let mut found = vec![];
+        for _ in 0..4 {
+            found.push(s.exists("lock.mba_session").await.unwrap());
+        }
+        assert_eq!(found, [true, true, false, false]);
     }
 
     #[test]

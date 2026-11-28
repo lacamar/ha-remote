@@ -115,47 +115,23 @@ fn noctalia_status() -> Result<Value> {
     ])?)?)
 }
 
-fn truthy(v: Option<&Value>) -> bool {
-    match v {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(Value::Number(n)) => n.as_f64() != Some(0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(a)) => !a.is_empty(),
-        Some(Value::Object(o)) => !o.is_empty(),
-    }
-}
-
-fn py_float(v: &Value) -> std::result::Result<f64, String> {
-    match v {
-        Value::Number(n) => n.as_f64().ok_or_else(|| format!("bad number {n}")),
-        Value::Bool(b) => Ok(f64::from(u8::from(*b))),
-        Value::String(s) => s
-            .trim()
-            .parse()
-            .map_err(|_| format!("could not convert string to float: {s:?}")),
-        other => Err(format!(
-            "float() argument must be a string or a number, not {other}"
-        )),
-    }
-}
-
 /// The level of an `ha_remote_cmd` event: fan percentage, else light brightness 0–255.
 fn level(data: &Value) -> std::result::Result<Option<i64>, String> {
     let given = |k| {
         data.get(k)
             .filter(|v| !(v.is_null() || *v == "" || *v == "None"))
+            .map(|v| {
+                v.as_f64()
+                    .ok_or_else(|| format!("{k} is not a number: {v}"))
+            })
     };
     let pct = if let Some(p) = given("percentage") {
-        py_float(p)?
+        p?
     } else if let Some(b) = given("brightness") {
-        py_float(b)? * 100.0 / 255.0
+        b? * 100.0 / 255.0
     } else {
         return Ok(None);
     };
-    if !pct.is_finite() {
-        return Err(format!("cannot round {pct}"));
-    }
     Ok(Some(py_round(pct).max(1)))
 }
 
@@ -454,7 +430,7 @@ impl Remote {
             let this = self.clone();
             tokio::spawn(async move {
                 if let Ok(Ok(status)) = tokio::task::spawn_blocking(noctalia_status).await
-                    && truthy(status.get("locked"))
+                    && status["locked"] == true
                 {
                     this.tell_auth(json!({"type": "lockscreen"}));
                 }
@@ -512,13 +488,13 @@ impl Remote {
     // ---- actions (run in a worker thread)
 
     fn lock(&self) -> Result<()> {
-        if truthy(noctalia_status()?.get("locked")) {
+        if noctalia_status()?["locked"] == true {
             info!("already locked: screen and keyboard off");
         } else {
             info!("locking");
             run(&["noctalia", "msg", "session", "lock"])?;
             sleep_s(1.5);
-            if !truthy(noctalia_status()?.get("locked")) {
+            if noctalia_status()?["locked"] != true {
                 return Err("noctalia did not lock: screen left on".into());
             }
         }
@@ -528,7 +504,7 @@ impl Remote {
     }
 
     fn unlock(&self) -> Result<()> {
-        if !truthy(noctalia_status()?.get("locked")) {
+        if noctalia_status()?["locked"] != true {
             info!("unlock: not locked");
             return Ok(());
         }
@@ -541,7 +517,7 @@ impl Remote {
         self.st().screen_off = false;
         sleep_s(0.5);
         // Unlocked meanwhile: the keystrokes would land in the focused window.
-        if !truthy(noctalia_status()?.get("locked")) {
+        if noctalia_status()?["locked"] != true {
             return Ok(());
         }
         run(&[
@@ -712,7 +688,7 @@ impl Remote {
     fn polkit_panel(&self, submit: bool) -> Result<()> {
         let status = noctalia_status()?;
         // Keys would go to the lock screen instead.
-        if truthy(status.get("locked"))
+        if status["locked"] == true
             || status.get("activePanelId").and_then(Value::as_str) != Some("polkit")
         {
             return Ok(());
@@ -757,7 +733,7 @@ impl Remote {
                 .to_owned()
         };
         let mut snap = Snapshot {
-            locked: truthy(status.get("locked")),
+            locked: status["locked"] == true,
             screen: percent(self.dev.screen.as_deref()),
             keyboard: percent(self.dev.kbd.as_deref()),
             power: power.map(|p| py_round(p as f64 / 1e6)),
@@ -920,12 +896,11 @@ impl Remote {
     }
 
     fn on_trigger(self: &Arc<Self>, trigger: &Value) {
-        let (before, after) = (trigger.get("from_state"), trigger.get("to_state"));
-        // No from_state, or from unavailable: HA restoring the helper, not a press.
-        let (true, true) = (truthy(before), truthy(after)) else {
+        let (before, after) = (&trigger["from_state"], &trigger["to_state"]);
+        if !(before.is_object() && after.is_object()) {
             return;
-        };
-        let (before, after) = (&before.unwrap()["state"], &after.unwrap()["state"]);
+        }
+        let (before, after) = (&before["state"], &after["state"]);
         if before == "unavailable" {
             return;
         }
@@ -1574,18 +1549,20 @@ mod tests {
 
     #[test]
     fn levels() {
-        assert_eq!(level(&json!({"percentage": "42.5"})), Ok(Some(42)));
+        assert_eq!(level(&json!({"percentage": 42.5})), Ok(Some(42)));
         assert_eq!(level(&json!({"percentage": 0})), Ok(Some(1)));
         assert_eq!(
             level(&json!({"percentage": "None", "brightness": 255})),
             Ok(Some(100))
         );
-        assert_eq!(level(&json!({"brightness": "128"})), Ok(Some(50)));
+        assert_eq!(level(&json!({"brightness": 128})), Ok(Some(50)));
         assert_eq!(
             level(&json!({"percentage": "", "brightness": null})),
             Ok(None)
         );
         assert!(level(&json!({"percentage": "x"})).is_err());
+        assert!(level(&json!({"brightness": "128"})).is_err());
+        assert!(level(&json!({"percentage": true})).is_err());
     }
 
     #[test]
