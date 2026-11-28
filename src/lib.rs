@@ -339,6 +339,19 @@ mod tests {
     }
 
     #[test]
+    fn empty_or_missing_prefix_falls_back_to_hostname() {
+        let host = slug(&short_hostname().to_lowercase());
+        assert_eq!(prefix(Some("")), host);
+        assert_eq!(prefix(None), host);
+    }
+
+    #[test]
+    fn prefix_punctuation_collapses_to_underscore() {
+        assert_eq!(prefix(Some("Work's MacBook.Air!!")), "work_s_macbook_air");
+        assert_eq!(prefix(Some("a - . b")), "a_b");
+    }
+
+    #[test]
     fn iso() {
         assert_eq!(iso_utc(0), "1970-01-01T00:00:00+00:00");
         assert_eq!(iso_utc(1_793_000_000), "2026-10-26T07:33:20+00:00");
