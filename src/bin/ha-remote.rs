@@ -650,10 +650,10 @@ impl Remote {
     fn command(&self, target: Option<&str>, cmd: Option<&str>, pct: Option<i64>) -> Result<()> {
         match target {
             Some("session") => {
-                return if cmd == Some("lock") {
-                    self.lock()
-                } else {
-                    self.unlock()
+                return match cmd {
+                    Some("lock") => self.lock(),
+                    Some("unlock") => self.unlock(),
+                    _ => Ok(()),
                 };
             }
             Some("music") => {
@@ -1430,17 +1430,29 @@ mod tests {
     ];
 
     #[test]
-    fn session_unlocks_for_every_cmd_but_lock() {
+    fn session_unlocks_only_on_unlock() {
         let mut remote = remote();
-        for cmd in [None, Some("on"), Some("unlock"), Some("off"), Some("lokc")] {
+        for cmd in [
+            None,
+            Some(""),
+            Some("on"),
+            Some("off"),
+            Some("lokc"),
+            Some("Unlock"),
+        ] {
             remote.st().screen_off = true;
             assert_eq!(
                 ran(&remote, Some("session"), cmd, None),
-                (true, UNLOCK.map(String::from).to_vec()),
+                (true, vec![]),
                 "{cmd:?}"
             );
-            assert!(!remote.st().screen_off, "{cmd:?}");
+            assert!(remote.st().screen_off, "{cmd:?}");
         }
+        assert_eq!(
+            ran(&remote, Some("session"), Some("unlock"), None),
+            (true, UNLOCK.map(String::from).to_vec())
+        );
+        assert!(!remote.st().screen_off);
         remote.dev.kbd = None;
         assert_eq!(
             ran(&remote, Some("session"), Some("lock"), None),
