@@ -69,7 +69,7 @@ impl Setup {
         if commands.is_empty() {
             return Ok(vec![]);
         }
-        let mut ws = Ws::connect(&self.url, false).await?;
+        let mut ws = Ws::connect(&self.url).await?;
         ws.auth(&self.token).await?;
         let mut results = vec![];
         for (i, command) in commands.iter().enumerate() {

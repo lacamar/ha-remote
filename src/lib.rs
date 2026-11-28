@@ -216,11 +216,10 @@ pub struct Ws {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     last_rx: Instant,
     pinged: bool,
-    heartbeat: bool,
 }
 
 impl Ws {
-    pub async fn connect(base: &str, heartbeat: bool) -> Result<Ws> {
+    pub async fn connect(base: &str) -> Result<Ws> {
         let url = format!("{base}/api/websocket")
             .replacen("https://", "wss://", 1)
             .replacen("http://", "ws://", 1);
@@ -234,7 +233,6 @@ impl Ws {
             stream,
             last_rx: Instant::now(),
             pinged: false,
-            heartbeat,
         })
     }
 
@@ -242,8 +240,6 @@ impl Ws {
         Ok(self.stream.send(Message::text(v.to_string())).await?)
     }
 
-    /// Next JSON message; None once the server closes. Like aiohttp's heartbeat,
-    /// pings after 30 s of silence and fails if nothing answers in another 15 s.
     pub async fn recv(&mut self) -> Result<Option<Value>> {
         loop {
             let wait = if self.pinged {
@@ -262,7 +258,7 @@ impl Ws {
                         Some(Ok(_)) => {}
                     }
                 }
-                _ = sleep_until(self.last_rx + wait), if self.heartbeat => {
+                _ = sleep_until(self.last_rx + wait) => {
                     if self.pinged {
                         return Ok(None);
                     }
@@ -324,6 +320,25 @@ pub fn py_round(x: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn recv_gives_up_after_an_unanswered_ping() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = server.accept().await.unwrap();
+            let _silent = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let mut ws = Ws::connect(&format!("http://127.0.0.1:{port}"))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        let start = Instant::now();
+        let reply = tokio::time::timeout(HEARTBEAT * 2, ws.recv()).await;
+        assert!(matches!(reply, Ok(Ok(None))));
+        assert!(start.elapsed() > HEARTBEAT);
+    }
 
     #[test]
     fn slug_matches_python() {

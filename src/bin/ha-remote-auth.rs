@@ -1302,7 +1302,7 @@ impl Auth {
     }
 
     async fn listen(self: &Rc<Self>, delay: &mut u64) -> Result<()> {
-        let mut ws = Ws::connect(&self.url, true).await?;
+        let mut ws = Ws::connect(&self.url).await?;
         self.handshake(&mut ws).await?;
         *delay = 1;
         let (tx, mut outbox) = mpsc::unbounded_channel();
@@ -1349,10 +1349,9 @@ impl Auth {
         report(is_socket, &format!("daemon socket {SOCKET}"));
         let http = ha_remote::http_client(&self.token, None, Some(Duration::from_secs(15)));
         let ha = async {
-            let mut ws =
-                tokio::time::timeout(Duration::from_secs(15), Ws::connect(&self.url, false))
-                    .await
-                    .map_err(|_| "timed out")??;
+            let mut ws = tokio::time::timeout(Duration::from_secs(15), Ws::connect(&self.url))
+                .await
+                .map_err(|_| "timed out")??;
             if let Err(e) = self.handshake(&mut ws).await {
                 if e.downcast_ref::<Fatal>().is_some() {
                     return Ok(Err(e.to_string()));
