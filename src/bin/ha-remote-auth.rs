@@ -1650,6 +1650,97 @@ mod tests {
             .await;
     }
 
+    async fn drive(a: &Rc<Auth>, owner: bool, lines: &[String]) -> (Result<()>, Vec<Value>) {
+        let (mut reader, mut peer) = pair();
+        let input = lines.iter().map(|l| format!("{l}\n")).collect::<String>();
+        spawn_local(async move {
+            let _ = peer.write_all(input.as_bytes()).await;
+        });
+        let (writer, mut outbox) = mpsc::unbounded_channel();
+        let result = a.serve(0, 0, owner, 7, &mut reader, &writer).await;
+        sleep(Duration::from_millis(10)).await;
+        let mut replies = Vec::new();
+        while let Ok(bytes) = outbox.try_recv() {
+            replies.push(serde_json::from_slice(&bytes).unwrap());
+        }
+        (result, replies)
+    }
+
+    #[tokio::test]
+    async fn serve_gating() {
+        LocalSet::new()
+            .run_until(async {
+                let owner_lines = [
+                    json!({"type": "presence", "active": false}),
+                    json!({"type": "hold", "s": 30}),
+                    json!({"type": "locked", "locked": true}),
+                    json!({"type": "ha", "id": 5, "op": {"toggle": {"entity_id": "input_boolean.lap_job", "on": true}}}),
+                    json!({"type": "subscribe", "entities": ["input_boolean.lap_job"]}),
+                ]
+                .map(|v| v.to_string());
+
+                let a = make("prefix = \"lap\"");
+                let (result, replies) = drive(&a, false, &owner_lines).await;
+                assert!(result.is_ok());
+                assert!(replies.is_empty());
+                assert!(a.agent.borrow().is_none());
+                assert!(a.hold_until.get().is_none());
+                assert!(!a.locked.get());
+                assert!(a.user_entities.borrow().is_none());
+                assert!(a.calls.borrow().is_empty());
+
+                let outside = json!({"type": "subscribe", "entities": ["input_boolean.lap_job", "input_boolean.door"]});
+                assert!(drive(&a, true, &[outside.to_string()]).await.0.is_ok());
+                assert!(a.user_entities.borrow().is_none());
+
+                let (result, replies) = drive(&a, true, &owner_lines).await;
+                assert!(result.is_ok());
+                assert_eq!(replies, [json!({"id": 5, "result": null})]);
+                assert_eq!(a.agent.borrow().as_ref().map(|(conn, _)| *conn), Some(7));
+                assert!(a.holding());
+                assert!(a.locked.get());
+                assert_eq!(
+                    *a.user_entities.borrow(),
+                    Some(vec!["input_boolean.lap_job".to_string()])
+                );
+                assert_eq!(
+                    a.calls.borrow().last().unwrap().0,
+                    "services/input_boolean/turn_on"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn serve_auth_and_line_limit() {
+        LocalSet::new()
+            .run_until(async {
+                let a = make("");
+                let auth = json!({"type": "auth", "stage": "start", "user": "root"}).to_string();
+                let locked = json!({"type": "locked", "locked": true}).to_string();
+                for owner in [false, true] {
+                    let (result, replies) = drive(&a, owner, &[auth.clone(), locked.clone()]).await;
+                    assert!(result.is_ok());
+                    assert_eq!(replies, [json!({"ok": false})]);
+                    assert!(!a.locked.get());
+                }
+
+                let padded = |n: usize| {
+                    json!({"type": "locked", "locked": true, "pad": "x".repeat(n)}).to_string()
+                };
+                assert!(
+                    drive(&a, true, &[padded(MAX_LINE as usize)])
+                        .await
+                        .0
+                        .is_err()
+                );
+                assert!(!a.locked.get());
+                assert!(drive(&a, true, &[padded(100)]).await.0.is_ok());
+                assert!(a.locked.get());
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn resubscribe() {
         LocalSet::new()
