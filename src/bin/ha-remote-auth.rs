@@ -1244,8 +1244,8 @@ impl Auth {
         }
     }
 
-    async fn handshake(&self, ws: &mut Ws) -> Result<()> {
-        ws.auth(&self.token).await?;
+    async fn handshake(&self, ws: &mut Ws) -> Result<String> {
+        let version = ws.auth(&self.token).await?;
         ws.send(&json!({"id": 1, "type": "auth/current_user"}))
             .await?;
         let me = ws.recv_some().await?;
@@ -1271,7 +1271,7 @@ impl Auth {
                 Fatal("subscribe failed; the token's HA user must be an admin".into()).into(),
             );
         }
-        Ok(())
+        Ok(version)
     }
 
     async fn on_connect(&self) {
@@ -1296,12 +1296,12 @@ impl Auth {
 
     async fn listen(self: &Rc<Self>, delay: &mut u64) -> Result<()> {
         let mut ws = Ws::connect(&self.url).await?;
-        self.handshake(&mut ws).await?;
+        let version = self.handshake(&mut ws).await?;
         *delay = 1;
         let (tx, mut outbox) = mpsc::unbounded_channel();
         self.ws.replace(Some(tx));
         self.connected.set(true);
-        info!("connected");
+        info!("connected to Home Assistant {version}");
         let result = async {
             self.on_connect().await;
             loop {
@@ -1345,13 +1345,15 @@ impl Auth {
             let mut ws = tokio::time::timeout(Duration::from_secs(15), Ws::connect(&self.url))
                 .await
                 .map_err(|_| "timed out")??;
-            if let Err(e) = self.handshake(&mut ws).await {
-                if e.downcast_ref::<Fatal>().is_some() {
-                    return Ok(Err(e.to_string()));
-                }
-                return Err(e);
-            }
-            let mut checks = vec![(true, "HA token, user and event subscriptions".to_owned())];
+            let version = match self.handshake(&mut ws).await {
+                Ok(version) => version,
+                Err(e) if e.downcast_ref::<Fatal>().is_some() => return Ok(Err(e.to_string())),
+                Err(e) => return Err(e),
+            };
+            let mut checks = vec![(
+                true,
+                format!("HA {version} token, user and event subscriptions"),
+            )];
             ws.send(&json!({"id": 4, "type": "config/auth/list"}))
                 .await?;
             let users = ws.recv_some().await?;
@@ -1809,7 +1811,9 @@ mod tests {
                 .await
                 .unwrap();
             ws.next().await;
-            ws.send(send(json!({"type": "auth_ok"}))).await.unwrap();
+            ws.send(send(json!({"type": "auth_ok", "ha_version": "2026.11.0"})))
+                .await
+                .unwrap();
             ws.next().await;
             ws.send(send(
                 json!({"id": 1, "type": "result", "result": {"id": "ha-remote"}}),

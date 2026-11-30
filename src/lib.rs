@@ -273,14 +273,15 @@ impl Ws {
         self.recv().await?.ok_or_else(|| "websocket closed".into())
     }
 
-    pub async fn auth(&mut self, token: &str) -> Result<()> {
+    pub async fn auth(&mut self, token: &str) -> Result<String> {
         self.recv_some().await?;
         self.send(&json!({"type": "auth", "access_token": token}))
             .await?;
-        if self.recv_some().await?["type"] != "auth_ok" {
+        let reply = self.recv_some().await?;
+        if reply["type"] != "auth_ok" {
             return Err(Fatal("HA rejected the token".into()).into());
         }
-        Ok(())
+        Ok(reply["ha_version"].as_str().unwrap_or("unknown").to_owned())
     }
 }
 
@@ -338,6 +339,32 @@ mod tests {
         let reply = tokio::time::timeout(HEARTBEAT * 2, ws.recv()).await;
         assert!(matches!(reply, Ok(Ok(None))));
         assert!(start.elapsed() > HEARTBEAT);
+    }
+
+    #[tokio::test]
+    async fn auth_returns_the_ha_version() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for reply in [
+                json!({"type": "auth_ok", "ha_version": "2026.11.0"}),
+                json!({"type": "auth_ok"}),
+            ] {
+                let (tcp, _) = server.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let send = |v: Value| Message::text(v.to_string());
+                ws.send(send(json!({"type": "auth_required"})))
+                    .await
+                    .unwrap();
+                ws.next().await;
+                ws.send(send(reply)).await.unwrap();
+            }
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        let mut ws = Ws::connect(&url).await.unwrap();
+        assert_eq!(ws.auth("token").await.unwrap(), "2026.11.0");
+        let mut ws = Ws::connect(&url).await.unwrap();
+        assert_eq!(ws.auth("token").await.unwrap(), "unknown");
     }
 
     #[test]
