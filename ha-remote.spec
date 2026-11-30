@@ -1,4 +1,4 @@
-%global tag 0.4.6
+%global tag 0.4.7
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,12 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Nov 30 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.7-1
+- Ws::auth returns ha_version (or "unknown")
+- ha-remote-auth logs 'connected to Home Assistant {version}' once per connection and shows it in chec
+- new lib test covers both cases
+- fake_ha sends ha_version. Setup fake server not changed: it tests auth_invalid rejection
+
 * Sat Nov 28 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.6-1
 - Lowercase configured entity prefix
 - Unlock session only on explicit unlock
