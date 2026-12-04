@@ -233,7 +233,7 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 pub struct Ws {
     stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
     last_rx: Instant,
-    pinged: bool,
+    pong_due: Option<Instant>,
 }
 
 impl Ws {
@@ -250,7 +250,7 @@ impl Ws {
         Ok(Ws {
             stream,
             last_rx: Instant::now(),
-            pinged: false,
+            pong_due: None,
         })
     }
 
@@ -258,17 +258,19 @@ impl Ws {
         Ok(self.stream.send(Message::text(v.to_string())).await?)
     }
 
+    pub async fn ping(&mut self, wait: Duration) -> Result<()> {
+        let due = Instant::now() + wait;
+        self.pong_due = Some(self.pong_due.map_or(due, |d| d.min(due)));
+        Ok(self.stream.send(Message::Ping(Default::default())).await?)
+    }
+
     pub async fn recv(&mut self) -> Result<Option<Value>> {
         loop {
-            let wait = if self.pinged {
-                HEARTBEAT + HEARTBEAT / 2
-            } else {
-                HEARTBEAT
-            };
+            let wake = self.pong_due.unwrap_or(self.last_rx + HEARTBEAT);
             tokio::select! {
                 msg = self.stream.next() => {
                     self.last_rx = Instant::now();
-                    self.pinged = false;
+                    self.pong_due = None;
                     match msg {
                         None | Some(Ok(Message::Close(_) | Message::Binary(_))) => return Ok(None),
                         Some(Err(e)) => return Err(e.into()),
@@ -276,12 +278,11 @@ impl Ws {
                         Some(Ok(_)) => {}
                     }
                 }
-                _ = sleep_until(self.last_rx + wait) => {
-                    if self.pinged {
-                        return Ok(None);
+                _ = sleep_until(wake) => {
+                    if self.pong_due.is_some() {
+                        return Err("no pong from Home Assistant".into());
                     }
-                    self.pinged = true;
-                    self.stream.send(Message::Ping(Default::default())).await?;
+                    self.ping(HEARTBEAT / 2).await?;
                 }
             }
         }
@@ -355,8 +356,35 @@ mod tests {
         tokio::time::pause();
         let start = Instant::now();
         let reply = tokio::time::timeout(HEARTBEAT * 2, ws.recv()).await;
-        assert!(matches!(reply, Ok(Ok(None))));
+        assert_eq!(
+            reply.unwrap().unwrap_err().to_string(),
+            "no pong from Home Assistant"
+        );
         assert!(start.elapsed() > HEARTBEAT);
+    }
+
+    #[tokio::test]
+    async fn ping_needs_a_pong_within_its_wait() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (tcp, _) = server.accept().await.unwrap();
+            let mut answering = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            while answering.next().await.is_some() {}
+            let (tcp, _) = server.accept().await.unwrap();
+            let _silent = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            std::future::pending::<()>().await;
+        });
+        let url = format!("http://127.0.0.1:{port}");
+        let wait = Duration::from_millis(300);
+        let mut ws = Ws::connect(&url).await.unwrap();
+        ws.ping(wait).await.unwrap();
+        assert!(tokio::time::timeout(wait * 3, ws.recv()).await.is_err());
+        drop(ws);
+        let mut ws = Ws::connect(&url).await.unwrap();
+        ws.ping(wait).await.unwrap();
+        let reply = tokio::time::timeout(wait * 3, ws.recv()).await;
+        assert!(reply.unwrap().is_err());
     }
 
     #[tokio::test]

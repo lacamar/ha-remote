@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::spawn_local;
 use tokio::time::{Instant, sleep};
 
@@ -30,6 +30,7 @@ const HOLD_MAX_S: f64 = 60.0;
 const MAX_LINE: u64 = 65536;
 const RATE_LIMIT: usize = 5;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
+const PROBE: Duration = Duration::from_secs(2);
 
 fn pam_files(etc: &Path, vendor: &Path) -> Vec<(PathBuf, PathBuf)> {
     PAM_SERVICES
@@ -544,6 +545,7 @@ struct Auth {
     locked: Cell<bool>,
     connected: Cell<bool>,
     ws: RefCell<Option<mpsc::UnboundedSender<Value>>>,
+    probe: Notify,
     ids: Cell<u64>,
     conns: Cell<u64>,
     #[cfg_attr(test, allow(dead_code))]
@@ -598,6 +600,7 @@ impl Auth {
             locked: Cell::new(false),
             connected: Cell::new(false),
             ws: RefCell::default(),
+            probe: Notify::new(),
             ids: Cell::new(4),
             conns: Cell::new(0),
             http,
@@ -903,6 +906,7 @@ impl Auth {
             {"action": approve, "title": "Approve", "authenticationRequired": true},
             {"action": deny, "title": "Deny", "destructive": true}]);
         self.subscribe(&request);
+        self.probe.notify_one();
         let sent = self
             .service("notify", &self.notify_service, json!({
                 "title": format!("{}: {}", self.name, kind.as_str()), "message": what, "data": data}))
@@ -992,10 +996,9 @@ impl Auth {
             self.discard(r);
             return r.approved();
         }
-        if typed || !self.connected.get() {
+        if typed || (request.is_none() && !self.connected.get()) {
             return false;
         }
-        // Submitted empty: wait here for the phone.
         let request = match request {
             Some(r) => r,
             None => {
@@ -1295,14 +1298,16 @@ impl Auth {
     }
 
     async fn listen(self: &Rc<Self>, delay: &mut u64) -> Result<()> {
-        let mut ws = Ws::connect(&self.url).await?;
+        let mut ws = Ws::connect(&self.url)
+            .await
+            .map_err(|e| format!("cannot reach Home Assistant: {e}"))?;
         let version = self.handshake(&mut ws).await?;
         *delay = 1;
         let (tx, mut outbox) = mpsc::unbounded_channel();
         self.ws.replace(Some(tx));
         self.connected.set(true);
         info!("connected to Home Assistant {version}");
-        let result = async {
+        let result: Result<()> = async {
             self.on_connect().await;
             loop {
                 tokio::select! {
@@ -1315,15 +1320,15 @@ impl Auth {
                         Some(_) => {}
                     },
                     Some(out) = outbox.recv() => ws.send(&out).await?,
+                    _ = self.probe.notified() => ws.ping(PROBE).await?,
                 }
             }
         }
         .await;
         self.connected.set(false);
-        self.abandon();
         self.ws.replace(None);
         self.user_subs.set(None);
-        result
+        result.map_err(|e| format!("disconnected: {e}").into())
     }
 
     async fn check(&self) -> bool {
@@ -1415,9 +1420,12 @@ impl Auth {
         });
         let mut delay = 1;
         loop {
-            if let Err(e) = self.listen(&mut delay).await {
-                exit_if_fatal(&e);
-                warn!("disconnected: {e}{}", tailscale_note(&self.url).await);
+            match self.listen(&mut delay).await {
+                Ok(()) => warn!("disconnected: Home Assistant closed the connection"),
+                Err(e) => {
+                    exit_if_fatal(&e);
+                    warn!("{e}{}", tailscale_note(&self.url).await);
+                }
             }
             sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(60);
@@ -1556,6 +1564,30 @@ mod tests {
                 a.ask(Kind::Sudo, "true", 1).await.unwrap();
                 assert!(!a.finish(prompt(), true, &mut reader, &writer).await);
                 assert!(a.get(1).is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn finish_waits_for_a_pending_request_while_disconnected() {
+        LocalSet::new()
+            .run_until(async {
+                let a = make("");
+                let (mut reader, _peer) = pair();
+                let (writer, _outbox) = mpsc::unbounded_channel();
+                let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                assert!(!a.connected.get());
+                let approve = spawn_local(async move {
+                    sleep(Duration::from_millis(50)).await;
+                    r.verdict.send_replace(Verdict::Approved);
+                });
+                let prompt = Prompt {
+                    kind: Kind::Sudo,
+                    what: "true".into(),
+                    app: 1,
+                };
+                assert!(a.finish(Some(prompt), false, &mut reader, &writer).await);
+                approve.await.unwrap();
             })
             .await;
     }
@@ -1799,7 +1831,7 @@ mod tests {
     }
 
     async fn fake_ha_session(
-        server: tokio::net::TcpListener,
+        server: &tokio::net::TcpListener,
     ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
         let (tcp, _) = server.accept().await.unwrap();
         let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
@@ -1826,25 +1858,86 @@ mod tests {
         ws
     }
 
+    async fn served_auth() -> (Rc<Auth>, tokio::net::TcpListener) {
+        let mut a = auth("");
+        a.approver = "phone".into();
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        a.url = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
+        (Rc::new(a), server)
+    }
+
     #[tokio::test]
-    async fn disconnect_cancels_a_blocking_wait() {
+    async fn approval_survives_a_reconnect() {
         LocalSet::new()
             .run_until(async {
-                let mut a = auth("");
-                a.approver = "phone".into();
-                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-                a.url = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
-                let a = Rc::new(a);
+                let (a, server) = served_auth().await;
                 let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
                 r.blocking.set(true);
+                let approve = json!({"type": "event", "event": {"event_type": ACTION_EVENT,
+                    "data": {"action": format!("HAREMOTE_APPROVE_{}", r.nonce)},
+                    "context": {"user_id": "phone"}}});
                 let ha = tokio::spawn(async move {
-                    let mut ws = fake_ha_session(server).await;
-                    ws.close(None).await.unwrap();
+                    drop(fake_ha_session(&server).await);
+                    let mut ws = fake_ha_session(&server).await;
+                    ws.send(Message::text(approve.to_string())).await.unwrap();
+                    while ws.next().await.is_some() {}
                 });
-                a.listen(&mut 1).await.unwrap();
-                ha.await.unwrap();
-                assert!(!a.connected.get());
-                assert_eq!(r.verdict(), Verdict::Cancelled);
+                let dropped = a.listen(&mut 1).await.unwrap_err().to_string();
+                assert!(dropped.starts_with("disconnected: "), "{dropped}");
+                assert_eq!(r.verdict(), Verdict::Pending);
+                let listener = {
+                    let a = a.clone();
+                    spawn_local(async move { a.listen(&mut 1).await })
+                };
+                let mut verdict = r.verdict.subscribe();
+                let waited = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    verdict.wait_for(|v| *v != Verdict::Pending),
+                );
+                assert_eq!(*waited.await.unwrap().unwrap(), Verdict::Approved);
+                listener.abort();
+                ha.abort();
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn listen_names_a_failed_connect() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, server) = served_auth().await;
+                drop(server);
+                let e = a.listen(&mut 1).await.unwrap_err().to_string();
+                assert!(e.starts_with("cannot reach Home Assistant: "), "{e}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn ask_pings_home_assistant() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, server) = served_auth().await;
+                let ha = tokio::spawn(async move {
+                    let mut ws = fake_ha_session(&server).await;
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_ping() {
+                            return true;
+                        }
+                    }
+                    false
+                });
+                let listener = {
+                    let a = a.clone();
+                    spawn_local(async move { a.listen(&mut 1).await })
+                };
+                while !a.connected.get() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                let pinged = tokio::time::timeout(Duration::from_secs(5), ha).await;
+                assert!(pinged.unwrap().unwrap());
+                listener.abort();
             })
             .await;
     }
@@ -1856,7 +1949,7 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let (actions, mut action_rx) = mpsc::unbounded_channel::<String>();
         let ha = tokio::spawn(async move {
-            let mut ws = fake_ha_session(server).await;
+            let mut ws = fake_ha_session(&server).await;
             let send = |v: Value| Message::text(v.to_string());
             let action = action_rx.recv().await.unwrap();
             let event = json!({"type": "event", "event": {"event_type": ACTION_EVENT,
