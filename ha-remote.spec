@@ -1,4 +1,4 @@
-%global tag 0.4.7
+%global tag 0.4.8
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Dec 04 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.8-1
+- Cause: HA tailnet peer offline since 2026-12-03, so each connect fails after 7.2s with ETIMEDOUT and
+- live drops come from hotspot relay changes and suspend/resume. Fix: ping HA on each approval request
+
 * Mon Nov 30 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.7-1
 - Ws::auth returns ha_version (or "unknown")
 - ha-remote-auth logs 'connected to Home Assistant {version}' once per connection and shows it in chec
