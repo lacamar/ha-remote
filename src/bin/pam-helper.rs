@@ -58,7 +58,7 @@ mod tests {
     use std::path::PathBuf;
     use std::thread;
 
-    fn serve(name: &str, reply: &'static [u8]) -> PathBuf {
+    fn serve(name: &str, reply: &'static [u8], hold: bool) -> PathBuf {
         let path =
             std::env::temp_dir().join(format!("pam-helper-{}-{name}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -68,7 +68,9 @@ mod tests {
             let mut line = String::new();
             BufReader::new(&s).read_line(&mut line).unwrap();
             s.write_all(reply).unwrap();
-            thread::sleep(Duration::from_secs(2));
+            if hold {
+                thread::sleep(Duration::from_secs(2));
+            }
         });
         path
     }
@@ -80,23 +82,25 @@ mod tests {
         for service in ["sudo", "polkit-1"] {
             for stage in ["start", "finish"] {
                 let req = json!({"type": "auth", "stage": stage, "service": service});
-                let code = |name: &str, reply: &'static [u8]| {
+                let code = |name: &str, reply: &'static [u8], hold: bool| {
                     ask(
-                        &serve(&format!("{service}-{stage}-{name}"), reply),
+                        &serve(&format!("{service}-{stage}-{name}"), reply, hold),
                         timeout,
                         stage,
                         &req,
                     )
                 };
                 assert_eq!(ask(&missing, timeout, stage, &req), 1);
-                assert_eq!(code("closed", b""), 1);
-                assert_eq!(code("silent", b"{\"asking\": true}\n"), 1);
-                assert_eq!(code("garbage", b"not json\n"), 1);
-                assert_eq!(code("truncated", b"{\"ok\": tr"), 1);
-                assert_eq!(code("string", b"{\"ok\": \"true\"}\n"), 1);
-                assert_eq!(code("null", b"{\"ok\": null}\n"), 1);
-                assert_eq!(code("denied", b"{\"ok\": false}\n"), 1);
-                assert_eq!(code("approved", b"{\"ok\": true}\n"), 0);
+                assert_eq!(code("closed", b"", false), 1);
+                assert_eq!(code("asked-closed", b"{\"asking\": true}\n", false), 1);
+                assert_eq!(code("silent", b"", true), 1);
+                assert_eq!(code("asked-silent", b"{\"asking\": true}\n", true), 1);
+                assert_eq!(code("garbage", b"not json\n", false), 1);
+                assert_eq!(code("truncated", b"{\"ok\": tr", false), 1);
+                assert_eq!(code("string", b"{\"ok\": \"true\"}\n", false), 1);
+                assert_eq!(code("null", b"{\"ok\": null}\n", false), 1);
+                assert_eq!(code("denied", b"{\"ok\": false}\n", false), 1);
+                assert_eq!(code("approved", b"{\"ok\": true}\n", false), 0);
             }
         }
     }
