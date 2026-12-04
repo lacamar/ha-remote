@@ -1320,6 +1320,7 @@ impl Auth {
         }
         .await;
         self.connected.set(false);
+        self.abandon();
         self.ws.replace(None);
         self.user_subs.set(None);
         result
@@ -1416,7 +1417,7 @@ impl Auth {
         loop {
             if let Err(e) = self.listen(&mut delay).await {
                 exit_if_fatal(&e);
-                warn!("disconnected: {e}{}", tailscale_note().await);
+                warn!("disconnected: {e}{}", tailscale_note(&self.url).await);
             }
             sleep(Duration::from_secs(delay)).await;
             delay = (delay * 2).min(60);
@@ -1797,6 +1798,57 @@ mod tests {
             .await;
     }
 
+    async fn fake_ha_session(
+        server: tokio::net::TcpListener,
+    ) -> tokio_tungstenite::WebSocketStream<tokio::net::TcpStream> {
+        let (tcp, _) = server.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+        let send = |v: Value| Message::text(v.to_string());
+        ws.send(send(json!({"type": "auth_required"})))
+            .await
+            .unwrap();
+        ws.next().await;
+        ws.send(send(json!({"type": "auth_ok", "ha_version": "2026.11.0"})))
+            .await
+            .unwrap();
+        ws.next().await;
+        ws.send(send(
+            json!({"id": 1, "type": "result", "result": {"id": "ha-remote"}}),
+        ))
+        .await
+        .unwrap();
+        for i in [2, 3] {
+            ws.next().await;
+            ws.send(send(json!({"id": i, "type": "result", "success": true})))
+                .await
+                .unwrap();
+        }
+        ws
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_a_blocking_wait() {
+        LocalSet::new()
+            .run_until(async {
+                let mut a = auth("");
+                a.approver = "phone".into();
+                let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                a.url = format!("http://127.0.0.1:{}", server.local_addr().unwrap().port());
+                let a = Rc::new(a);
+                let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                r.blocking.set(true);
+                let ha = tokio::spawn(async move {
+                    let mut ws = fake_ha_session(server).await;
+                    ws.close(None).await.unwrap();
+                });
+                a.listen(&mut 1).await.unwrap();
+                ha.await.unwrap();
+                assert!(!a.connected.get());
+                assert_eq!(r.verdict(), Verdict::Cancelled);
+            })
+            .await;
+    }
+
     async fn fake_ha(approve: bool) {
         let mut a = auth("");
         a.approver = "phone".into();
@@ -1804,28 +1856,8 @@ mod tests {
         let port = server.local_addr().unwrap().port();
         let (actions, mut action_rx) = mpsc::unbounded_channel::<String>();
         let ha = tokio::spawn(async move {
-            let (tcp, _) = server.accept().await.unwrap();
-            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut ws = fake_ha_session(server).await;
             let send = |v: Value| Message::text(v.to_string());
-            ws.send(send(json!({"type": "auth_required"})))
-                .await
-                .unwrap();
-            ws.next().await;
-            ws.send(send(json!({"type": "auth_ok", "ha_version": "2026.11.0"})))
-                .await
-                .unwrap();
-            ws.next().await;
-            ws.send(send(
-                json!({"id": 1, "type": "result", "result": {"id": "ha-remote"}}),
-            ))
-            .await
-            .unwrap();
-            for i in [2, 3] {
-                ws.next().await;
-                ws.send(send(json!({"id": i, "type": "result", "success": true})))
-                    .await
-                    .unwrap();
-            }
             let action = action_rx.recv().await.unwrap();
             let event = json!({"type": "event", "event": {"event_type": ACTION_EVENT,
                 "data": {"action": action}, "context": {"user_id": "phone"}}});

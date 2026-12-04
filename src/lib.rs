@@ -161,7 +161,7 @@ pub async fn run_timeout(cmd: &[&str], timeout: Duration) -> std::io::Result<std
     })?
 }
 
-pub async fn tailscale_note() -> String {
+pub async fn tailscale_note(url: &str) -> String {
     let Ok(out) = run_timeout(&["tailscale", "status", "--json"], Duration::from_secs(5)).await
     else {
         return String::new();
@@ -169,11 +169,29 @@ pub async fn tailscale_note() -> String {
     let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
         return String::new();
     };
+    let host = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    tailscale_status_note(&v, &host)
+}
+
+fn tailscale_status_note(v: &Value, host: &str) -> String {
     match v.get("BackendState") {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) if s == "Running" => String::new(),
-        Some(Value::String(s)) => format!(" (tailscale {s}: run tailscale up)"),
-        Some(other) => format!(" (tailscale {other}: run tailscale up)"),
+        None | Some(Value::Null) => return String::new(),
+        Some(Value::String(s)) if s == "Running" => {}
+        Some(Value::String(s)) => return format!(" (tailscale {s}: run tailscale up)"),
+        Some(other) => return format!(" (tailscale {other}: run tailscale up)"),
+    }
+    let offline = v["Peer"].as_object().into_iter().flatten().find(|(_, p)| {
+        p["DNSName"].as_str().map(|d| d.trim_end_matches('.')) == Some(host) && p["Online"] == false
+    });
+    match offline {
+        Some((_, p)) => format!(
+            " (tailscale peer {host} offline, last seen {})",
+            p["LastSeen"].as_str().unwrap_or("never")
+        ),
+        None => String::new(),
     }
 }
 
@@ -365,6 +383,31 @@ mod tests {
         assert_eq!(ws.auth("token").await.unwrap(), "2026.11.0");
         let mut ws = Ws::connect(&url).await.unwrap();
         assert_eq!(ws.auth("token").await.unwrap(), "unknown");
+    }
+
+    #[test]
+    fn tailscale_note_names_an_offline_ha_peer() {
+        let status = |state: &str, online: bool| {
+            json!({"BackendState": state, "Peer": {
+                "k1": {"DNSName": "phone.tail0.ts.net.", "Online": false},
+                "k2": {"DNSName": "ha.tail0.ts.net.", "Online": online,
+                       "LastSeen": "2026-12-03T11:00:23Z"}}})
+        };
+        let host = "ha.tail0.ts.net";
+        assert_eq!(
+            tailscale_status_note(&status("Running", false), host),
+            " (tailscale peer ha.tail0.ts.net offline, last seen 2026-12-03T11:00:23Z)"
+        );
+        assert_eq!(tailscale_status_note(&status("Running", true), host), "");
+        assert_eq!(
+            tailscale_status_note(&status("Running", false), "ha.lan"),
+            ""
+        );
+        assert_eq!(
+            tailscale_status_note(&status("Stopped", false), host),
+            " (tailscale Stopped: run tailscale up)"
+        );
+        assert_eq!(tailscale_status_note(&json!({}), host), "");
     }
 
     #[test]
