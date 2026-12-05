@@ -24,6 +24,7 @@ const DENY_EVENT: &str = "Deny";
 const ACTION_EVENT: &str = "mobile_app_notification_action";
 const SOCKET: &str = ha_remote::AUTH_SOCKET;
 const PENDING: &str = "/var/lib/ha-remote/pending";
+const IMMUROK_SOCKET: &str = "/run/immurok/pam.sock";
 const HELPER: &str = "/usr/libexec/ha-remote/pam-helper";
 const PAM_SERVICES: [&str; 4] = ["sudo", "sudo-i", "polkit-1", "login"];
 const HOLD_MAX_S: f64 = 60.0;
@@ -291,6 +292,44 @@ fn press_enter(tty: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn immurok_trusted(socket: &Path) -> bool {
+    let Some(meta) = socket
+        .parent()
+        .and_then(|d| std::fs::symlink_metadata(d).ok())
+    else {
+        return false;
+    };
+    let daemon = getpwnam("immurok").map(|u| u.uid);
+    let me = std::fs::metadata("/proc/self").map(|m| m.uid()).ok();
+    meta.is_dir()
+        && meta.mode() & 0o022 == 0
+        && (Some(meta.uid()) == me || Some(meta.uid()) == daemon)
+}
+
+fn immurok_verdict(line: &str) -> Option<bool> {
+    (!line.starts_with("RETRY:")).then(|| line.starts_with("OK"))
+}
+
+async fn immurok_auth(socket: &Path, user: &str, service: &str) -> bool {
+    if !immurok_trusted(socket) {
+        return false;
+    }
+    let Ok(mut stream) = UnixStream::connect(socket).await else {
+        return false;
+    };
+    let request = format!("AUTH:{user}:{service}:hints");
+    if stream.write_all(request.as_bytes()).await.is_err() {
+        return false;
+    }
+    let mut lines = BufReader::new(stream).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        if let Some(ok) = immurok_verdict(&line) {
+            return ok;
+        }
+    }
+    false
+}
+
 fn kill(pid: i32, sig: i32) -> io::Result<()> {
     // SAFETY: kill(2) takes plain integers.
     if unsafe { libc::kill(pid, sig) } < 0 {
@@ -491,6 +530,7 @@ struct Request {
     blocking: Cell<bool>,
     event: Option<String>,
     sub: Cell<Option<u64>>,
+    phone: bool,
 }
 
 impl Request {
@@ -541,6 +581,7 @@ struct Auth {
     stale: RefCell<Vec<String>>,
     hold_until: Cell<Option<Instant>>,
     requests: RefCell<HashMap<i32, Rc<Request>>>,
+    immurok: PathBuf,
     agent: RefCell<Option<(u64, Writer)>>,
     locked: Cell<bool>,
     connected: Cell<bool>,
@@ -596,6 +637,7 @@ impl Auth {
             ),
             hold_until: Cell::new(None),
             requests: RefCell::default(),
+            immurok: PathBuf::from(IMMUROK_SOCKET),
             agent: RefCell::default(),
             locked: Cell::new(false),
             connected: Cell::new(false),
@@ -823,6 +865,7 @@ impl Auth {
             .requests
             .borrow()
             .values()
+            .filter(|r| r.phone)
             .map(|r| r.tag() + "\n")
             .collect();
         let _ = std::fs::write(PENDING, tags);
@@ -877,22 +920,7 @@ impl Auth {
         }
         self.asked.borrow_mut().push(now);
         let tapped = self.tap.contains(kind.as_str());
-        let request = Rc::new(Request {
-            kind,
-            what: what.to_owned(),
-            app,
-            tty: matches!(kind, Kind::Sudo | Kind::Polkit)
-                .then(|| tty_of(app))
-                .flatten(),
-            nonce: token_hex(16),
-            verdict: watch::Sender::new(Verdict::Pending),
-            blocking: Cell::new(false),
-            // The app's tap confirmation only shows the event name; HA caps it at 64.
-            event: tapped.then(|| truncate(&line, 64)),
-            sub: Cell::new(None),
-        });
-        self.requests.borrow_mut().insert(app, request.clone());
-        self.save();
+        let request = self.register(kind, what, app, tapped.then(|| truncate(&line, 64)), true);
         info!("asking approval for {}: {what}", kind.as_str());
         let approve = format!("HAREMOTE_APPROVE_{}", request.nonce);
         let deny = format!("HAREMOTE_DENY_{}", request.nonce);
@@ -920,6 +948,61 @@ impl Auth {
         Some(request)
     }
 
+    fn register(
+        self: &Rc<Self>,
+        kind: Kind,
+        what: &str,
+        app: i32,
+        event: Option<String>,
+        phone: bool,
+    ) -> Rc<Request> {
+        let request = Rc::new(Request {
+            kind,
+            what: what.to_owned(),
+            app,
+            tty: matches!(kind, Kind::Sudo | Kind::Polkit)
+                .then(|| tty_of(app))
+                .flatten(),
+            nonce: token_hex(16),
+            verdict: watch::Sender::new(Verdict::Pending),
+            blocking: Cell::new(false),
+            event,
+            sub: Cell::new(None),
+            phone,
+        });
+        self.requests.borrow_mut().insert(app, request.clone());
+        self.save();
+        request
+    }
+
+    async fn touch(self: Rc<Self>, request: Rc<Request>, service: String) {
+        let mut verdict = request.verdict.subscribe();
+        let ok = tokio::select! {
+            ok = immurok_auth(&self.immurok, &self.user.name, &service) => ok,
+            _ = verdict.wait_for(|v| *v != Verdict::Pending) => false,
+        };
+        if !ok || !self.is_current(&request) {
+            return;
+        }
+        let approved = request.verdict.send_if_modified(|v| {
+            let pending = *v == Verdict::Pending;
+            if pending {
+                *v = Verdict::Approved;
+            }
+            pending
+        });
+        if approved {
+            info!(
+                "{} approved by fingerprint: {}",
+                request.kind.as_str(),
+                request.what
+            );
+            if let Err(e) = self.submit(&request) {
+                warn!("submit failed: {e}");
+            }
+        }
+    }
+
     fn discard(self: &Rc<Self>, request: &Rc<Request>) {
         if !self.is_current(request) {
             return;
@@ -931,7 +1014,9 @@ impl Auth {
             let id = self.next_id();
             self.ws_send(json!({"id": id, "type": "unsubscribe_events", "subscription": sub}));
         }
-        spawn_local(self.clone().clear(request.tag()));
+        if request.phone {
+            spawn_local(self.clone().clear(request.tag()));
+        }
     }
 
     async fn clear(self: Rc<Self>, tag: String) {
@@ -958,20 +1043,39 @@ impl Auth {
     async fn start(
         self: &Rc<Self>,
         prompt: Option<Prompt>,
+        service: &str,
         reader: &mut BufReader<OwnedReadHalf>,
         writer: &Writer,
     ) -> bool {
-        let Some(Prompt { kind, what, app }) = prompt.filter(|_| self.connected.get()) else {
+        let Some(Prompt { kind, what, app }) = prompt else {
             return false;
         };
-        let request = match self.get(app) {
-            Some(r) => r,
-            None => match self.ask(kind, &what, app).await {
-                Some(r) => r,
-                None => return false,
-            },
+        let touch = kind != Kind::Lockscreen && self.immurok.exists();
+        let (request, fresh) = match self.get(app) {
+            Some(r) => (Some(r), false),
+            None if self.connected.get() => (self.ask(kind, &what, app).await, true),
+            None => (None, true),
         };
-        let _ = writer.send(b"{\"asking\": true}\n".to_vec());
+        let phone = request.as_ref().is_some_and(|r| r.phone);
+        let request = match request {
+            Some(r) => r,
+            None if touch => {
+                let r = self.register(kind, &what, app, None, false);
+                spawn_local(self.clone().expire(r.clone()));
+                r
+            }
+            None => return false,
+        };
+        if touch && fresh {
+            spawn_local(self.clone().touch(request.clone(), service.to_owned()));
+        }
+        let _ = writer.send(
+            format!(
+                "{}\n",
+                json!({"asking": true, "phone": phone, "touch": touch})
+            )
+            .into_bytes(),
+        );
         // The lock screen covers the polkit panel, so nothing could submit it.
         if kind == Kind::Polkit && self.locked.get() {
             return self.wait(&request, reader).await;
@@ -1168,7 +1272,13 @@ impl Auth {
                 Msg::Auth(req) => {
                     let prompt = self.describe(pid, uid, &req);
                     let ok = if req.stage == Stage::Start {
-                        self.start(prompt, reader, writer).await
+                        self.start(
+                            prompt,
+                            req.service.as_deref().unwrap_or_default(),
+                            reader,
+                            writer,
+                        )
+                        .await
                     } else {
                         self.finish(prompt, req.typed, reader, writer).await
                     };
@@ -1475,8 +1585,9 @@ mod tests {
     }
 
     fn auth(extra: &str) -> Auth {
-        let a = Auth::new(config(extra).unwrap());
+        let mut a = Auth::new(config(extra).unwrap());
         a.stale.take();
+        a.immurok = PathBuf::from("/nonexistent/immurok/pam.sock");
         a
     }
 
@@ -1507,7 +1618,8 @@ mod tests {
                     what: "true".into(),
                     app: 1,
                 };
-                a.start(Some(prompt), &mut reader, &writer).await
+                a.start(Some(prompt), "polkit-1", &mut reader, &writer)
+                    .await
             })
         };
         sleep(Duration::from_millis(10)).await;
@@ -1657,6 +1769,91 @@ mod tests {
         a.on_action(&action("DENY", r, ACTION_EVENT, ""));
         let sent: Value = serde_json::from_slice(&rx.try_recv().unwrap()).unwrap();
         assert_eq!(sent, json!({"type": "polkit", "submit": false}));
+    }
+
+    #[test]
+    fn immurok_reply_lines() {
+        assert_eq!(immurok_verdict("RETRY:2"), None);
+        assert_eq!(immurok_verdict("OK"), Some(true));
+        assert_eq!(immurok_verdict("OK:PRE_AUTH"), Some(true));
+        assert_eq!(immurok_verdict("DENY:NOT_OWNER"), Some(false));
+        assert_eq!(immurok_verdict("TIMEOUT"), Some(false));
+        assert_eq!(immurok_verdict(""), Some(false));
+    }
+
+    fn fake_immurok(
+        name: &str,
+        reply: &'static [u8],
+    ) -> (PathBuf, tokio::sync::oneshot::Receiver<String>) {
+        let dir =
+            std::env::temp_dir().join(format!("ha-remote-immurok-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        spawn_local(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 256];
+            let n = s.read(&mut buf).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+            let _ = s.write_all(reply).await;
+            let _ = s.read(&mut buf).await;
+        });
+        (path, rx)
+    }
+
+    async fn touch_start(name: &str, reply: &'static [u8], connected: bool) -> (Rc<Auth>, String) {
+        let mut a = auth("");
+        let (path, sent) = fake_immurok(name, reply);
+        a.immurok = path;
+        let a = Rc::new(a);
+        a.connected.set(connected);
+        let (mut reader, _peer) = pair();
+        let (writer, _outbox) = mpsc::unbounded_channel();
+        let prompt = Prompt {
+            kind: Kind::Sudo,
+            what: "true".into(),
+            app: 1,
+        };
+        assert!(!a.start(Some(prompt), "sudo", &mut reader, &writer).await);
+        let sent = sent.await.unwrap();
+        sleep(Duration::from_millis(20)).await;
+        (a, sent)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fingerprint_approves_without_ha() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, sent) = touch_start("ok", b"RETRY:2\nOK\n", false).await;
+                assert_eq!(sent, "AUTH:root:sudo:hints");
+                let r = a.get(1).unwrap();
+                assert!(r.approved());
+                assert!(!r.phone);
+                let (a, _) = touch_start("deny", b"DENY\n", false).await;
+                assert_eq!(a.get(1).unwrap().verdict(), Verdict::Pending);
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn typed_password_cancels_fingerprint() {
+        LocalSet::new()
+            .run_until(async {
+                let (a, _) = touch_start("typed", b"RETRY:1\n", false).await;
+                let (mut reader, _peer) = pair();
+                let (writer, _outbox) = mpsc::unbounded_channel();
+                let prompt = Prompt {
+                    kind: Kind::Sudo,
+                    what: "true".into(),
+                    app: 1,
+                };
+                assert!(!a.finish(Some(prompt), true, &mut reader, &writer).await);
+                assert!(a.get(1).is_none());
+            })
+            .await;
     }
 
     #[tokio::test]

@@ -36,19 +36,23 @@ fn exchange(socket: &Path, timeout: Duration, stage: &str, req: &Value) -> std::
     for line in BufReader::new(s).lines() {
         let reply: Value = serde_json::from_str(&line?)?;
         if reply["asking"] == true {
-            println!(
-                "{}",
-                if stage == "start" {
-                    "Approve on your phone, or enter the password."
-                } else {
-                    "Approve on your phone."
-                }
-            );
+            println!("{}", prompt_text(stage, &reply));
         } else if let Some(ok) = reply.get("ok") {
             return Ok(if ok.as_bool() == Some(true) { 0 } else { 1 });
         }
     }
     Ok(1)
+}
+
+fn prompt_text(stage: &str, reply: &Value) -> &'static str {
+    let phone = reply.get("phone").is_none_or(|p| p == true);
+    let touch = reply["touch"] == true;
+    match (stage == "start", phone, touch) {
+        (true, true, true) => "Approve on your phone, touch the sensor, or enter the password.",
+        (true, false, true) => "Touch the sensor, or enter the password.",
+        (true, _, _) => "Approve on your phone, or enter the password.",
+        (false, _, _) => "Approve on your phone.",
+    }
 }
 
 #[cfg(test)]
@@ -73,6 +77,27 @@ mod tests {
             }
         });
         path
+    }
+
+    #[test]
+    fn prompt_names_every_way_in() {
+        let r = |v: Value| prompt_text("start", &v);
+        assert_eq!(
+            r(json!({"asking": true})),
+            "Approve on your phone, or enter the password."
+        );
+        assert_eq!(
+            r(json!({"asking": true, "phone": true, "touch": true})),
+            "Approve on your phone, touch the sensor, or enter the password."
+        );
+        assert_eq!(
+            r(json!({"asking": true, "phone": false, "touch": true})),
+            "Touch the sensor, or enter the password."
+        );
+        assert_eq!(
+            prompt_text("finish", &json!({"asking": true})),
+            "Approve on your phone."
+        );
     }
 
     #[test]

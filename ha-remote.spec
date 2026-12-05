@@ -1,4 +1,4 @@
-%global tag 0.4.9
+%global tag 0.4.10
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Dec 05 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.10-1
+- immurok fingerprint alongside phone and password
+- Prompt names the sensor
+
 * Sat Dec 05 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.9-1
 - Bumped http 1.6.0, ipnet 2.12.3, pin-project-lite 0.2.19 in Cargo.lock
 
