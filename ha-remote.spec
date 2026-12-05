@@ -1,4 +1,4 @@
-%global tag 0.4.8
+%global tag 0.4.9
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Dec 05 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.9-1
+- Bumped http 1.6.0, ipnet 2.12.3, pin-project-lite 0.2.19 in Cargo.lock
+
 * Fri Dec 04 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.8-1
 - Cause: HA tailnet peer offline since 2026-12-03, so each connect fails after 7.2s with ETIMEDOUT and
 - live drops come from hotspot relay changes and suspend/resume. Fix: ping HA on each approval request
