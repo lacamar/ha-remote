@@ -593,6 +593,8 @@ struct Auth {
     http: reqwest::Client,
     #[cfg(test)]
     calls: RefCell<Vec<(String, String, Value)>>,
+    #[cfg(test)]
+    offline: Cell<bool>,
 }
 
 impl Auth {
@@ -648,6 +650,8 @@ impl Auth {
             http,
             #[cfg(test)]
             calls: RefCell::default(),
+            #[cfg(test)]
+            offline: Cell::new(false),
         }
     }
 }
@@ -742,6 +746,9 @@ impl Auth {
     async fn rest(&self, path: &str, body: Option<Value>) -> Result<Value> {
         #[cfg(test)]
         {
+            if self.offline.get() {
+                return Err("offline".into());
+            }
             self.calls
                 .borrow_mut()
                 .push((path.into(), String::new(), body.unwrap_or_default()));
@@ -866,7 +873,9 @@ impl Auth {
             .borrow()
             .values()
             .filter(|r| r.phone)
-            .map(|r| r.tag() + "\n")
+            .map(|r| r.tag())
+            .chain(self.stale.borrow().iter().cloned())
+            .map(|t| t + "\n")
             .collect();
         let _ = std::fs::write(PENDING, tags);
     }
@@ -1015,18 +1024,24 @@ impl Auth {
             self.ws_send(json!({"id": id, "type": "unsubscribe_events", "subscription": sub}));
         }
         if request.phone {
-            spawn_local(self.clone().clear(request.tag()));
+            let (me, tag) = (self.clone(), request.tag());
+            spawn_local(async move { me.clear(tag).await });
         }
     }
 
-    async fn clear(self: Rc<Self>, tag: String) {
-        let _ = self
+    async fn clear(&self, tag: String) {
+        let cleared = self
             .service(
                 "notify",
                 &self.notify_service,
-                json!({"message": "clear_notification", "data": {"tag": tag}}),
+                json!({"message": "clear_notification", "data": {"tag": &tag}}),
             )
             .await;
+        if let Err(e) = cleared {
+            warn!("clear {tag} failed, retry on reconnect: {e}");
+            self.stale.borrow_mut().push(tag);
+            self.save();
+        }
     }
 
     async fn expire(self: Rc<Self>, request: Rc<Request>) {
@@ -1389,16 +1404,10 @@ impl Auth {
 
     async fn on_connect(&self) {
         let stale = self.stale.take();
-        for tag in stale {
-            let _ = self
-                .service(
-                    "notify",
-                    &self.notify_service,
-                    json!({"message": "clear_notification", "data": {"tag": tag}}),
-                )
-                .await;
-        }
         self.save();
+        for tag in stale {
+            self.clear(tag).await;
+        }
         let requests: Vec<_> = self.requests.borrow().values().cloned().collect();
         for request in requests {
             self.subscribe(&request);
@@ -1983,6 +1992,24 @@ mod tests {
                 let sent = rx.try_recv().unwrap();
                 assert_eq!(sent, json!({"id": r.sub.get().unwrap(), "type": "subscribe_events", "event_type": "sudo: true"}));
                 assert!(rx.try_recv().is_err());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn clear_retries_on_reconnect() {
+        LocalSet::new()
+            .run_until(async {
+                let a = make("");
+                let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                a.offline.set(true);
+                a.discard(&r);
+                sleep(Duration::from_millis(10)).await;
+                assert_eq!(*a.stale.borrow(), [r.tag()]);
+                a.offline.set(false);
+                a.on_connect().await;
+                assert!(a.stale.borrow().is_empty());
+                assert_eq!(last_data(&a)["tag"], r.tag());
             })
             .await;
     }
