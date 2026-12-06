@@ -1,4 +1,4 @@
-%global tag 0.4.14
+%global tag 0.4.15
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.15-1
+- Re-arm fingerprint after mismatches
+- Retry fingerprint when daemon busy
+
 * Sun Dec 06 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.14-1
 - Fix retire_shared_tag test in containers
 

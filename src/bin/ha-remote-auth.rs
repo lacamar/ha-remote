@@ -26,6 +26,8 @@ const SOCKET: &str = ha_remote::AUTH_SOCKET;
 const PENDING: &str = "/var/lib/ha-remote/pending";
 const TAG: &str = "ha-remote";
 const IMMUROK_SOCKET: &str = "/run/immurok/pam.sock";
+const TOUCH_ROUNDS: u32 = 4;
+const TOUCH_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 const HELPER: &str = "/usr/libexec/ha-remote/pam-helper";
 const PAM_SERVICES: [&str; 4] = ["sudo", "sudo-i", "polkit-1", "login"];
 const HOLD_MAX_S: f64 = 60.0;
@@ -307,28 +309,41 @@ fn immurok_trusted(socket: &Path) -> bool {
         && (Some(meta.uid()) == me || Some(meta.uid()) == daemon)
 }
 
-fn immurok_verdict(line: &str) -> Option<bool> {
-    (!line.starts_with("RETRY:")).then(|| line.starts_with("OK"))
+#[derive(Debug, PartialEq)]
+enum Touch {
+    Approved,
+    Again,
+    Stop,
 }
 
-async fn immurok_auth(socket: &Path, user: &str, service: &str) -> bool {
+fn immurok_verdict(line: &str) -> Option<Touch> {
+    match line.trim_end() {
+        l if l.starts_with("RETRY:") => None,
+        l if l.starts_with("OK") => Some(Touch::Approved),
+        "DENY:FP_DENIED" | "DENY:TIMEOUT" | "DENY:NOT_CONNECTED" | "DENY:NOT_VERIFIED"
+        | "ERROR:BUSY" => Some(Touch::Again),
+        _ => Some(Touch::Stop),
+    }
+}
+
+async fn immurok_auth(socket: &Path, user: &str, service: &str) -> Touch {
     if !immurok_trusted(socket) {
-        return false;
+        return Touch::Stop;
     }
     let Ok(mut stream) = UnixStream::connect(socket).await else {
-        return false;
+        return Touch::Again;
     };
     let request = format!("AUTH:{user}:{service}:hints");
     if stream.write_all(request.as_bytes()).await.is_err() {
-        return false;
+        return Touch::Again;
     }
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Some(ok) = immurok_verdict(&line) {
-            return ok;
+        if let Some(touch) = immurok_verdict(&line) {
+            return touch;
         }
     }
-    false
+    Touch::Again
 }
 
 fn kill(pid: i32, sig: i32) -> io::Result<()> {
@@ -977,11 +992,22 @@ impl Auth {
 
     async fn touch(self: Rc<Self>, request: Rc<Request>, service: String) {
         let mut verdict = request.verdict.subscribe();
-        let ok = tokio::select! {
-            ok = immurok_auth(&self.immurok, &self.user.name, &service) => ok,
-            _ = verdict.wait_for(|v| *v != Verdict::Pending) => false,
-        };
-        if !ok || !self.is_current(&request) {
+        for round in 1..=TOUCH_ROUNDS {
+            let outcome = tokio::select! {
+                o = immurok_auth(&self.immurok, &self.user.name, &service) => o,
+                _ = verdict.wait_for(|v| *v != Verdict::Pending) => return,
+            };
+            match outcome {
+                Touch::Approved => break,
+                Touch::Stop => return,
+                Touch::Again if round == TOUCH_ROUNDS => return,
+                Touch::Again => tokio::select! {
+                    _ = sleep(TOUCH_PAUSE) => {}
+                    _ = verdict.wait_for(|v| *v != Verdict::Pending) => return,
+                },
+            }
+        }
+        if !self.is_current(&request) {
             return;
         }
         let approved = request.verdict.send_if_modified(|v| {
@@ -1785,16 +1811,18 @@ mod tests {
     #[test]
     fn immurok_reply_lines() {
         assert_eq!(immurok_verdict("RETRY:2"), None);
-        assert_eq!(immurok_verdict("OK"), Some(true));
-        assert_eq!(immurok_verdict("OK:PRE_AUTH"), Some(true));
-        assert_eq!(immurok_verdict("DENY:NOT_OWNER"), Some(false));
-        assert_eq!(immurok_verdict("TIMEOUT"), Some(false));
-        assert_eq!(immurok_verdict(""), Some(false));
+        assert_eq!(immurok_verdict("OK:AUTHENTICATED"), Some(Touch::Approved));
+        assert_eq!(immurok_verdict("OK:PRE_AUTH"), Some(Touch::Approved));
+        assert_eq!(immurok_verdict("DENY:FP_DENIED"), Some(Touch::Again));
+        assert_eq!(immurok_verdict("ERROR:BUSY"), Some(Touch::Again));
+        assert_eq!(immurok_verdict("DENY:NOT_OWNER"), Some(Touch::Stop));
+        assert_eq!(immurok_verdict("DENY:SERVICE_DISABLED"), Some(Touch::Stop));
+        assert_eq!(immurok_verdict(""), Some(Touch::Stop));
     }
 
     fn fake_immurok(
         name: &str,
-        reply: &'static [u8],
+        replies: &'static [&'static [u8]],
     ) -> (PathBuf, tokio::sync::oneshot::Receiver<String>) {
         let dir =
             std::env::temp_dir().join(format!("ha-remote-immurok-{}-{name}", std::process::id()));
@@ -1805,19 +1833,27 @@ mod tests {
         let listener = UnixListener::bind(&path).unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
         spawn_local(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 256];
-            let n = s.read(&mut buf).await.unwrap();
-            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
-            let _ = s.write_all(reply).await;
-            let _ = s.read(&mut buf).await;
+            let mut tx = Some(tx);
+            for reply in replies {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 256];
+                let n = s.read(&mut buf).await.unwrap();
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+                let _ = s.write_all(reply).await;
+            }
         });
         (path, rx)
     }
 
-    async fn touch_start(name: &str, reply: &'static [u8], connected: bool) -> (Rc<Auth>, String) {
+    async fn touch_start(
+        name: &str,
+        replies: &'static [&'static [u8]],
+        connected: bool,
+    ) -> (Rc<Auth>, String) {
         let mut a = auth("");
-        let (path, sent) = fake_immurok(name, reply);
+        let (path, sent) = fake_immurok(name, replies);
         a.immurok = path;
         let a = Rc::new(a);
         a.connected.set(connected);
@@ -1830,7 +1866,7 @@ mod tests {
         };
         assert!(!a.start(Some(prompt), "sudo", &mut reader, &writer).await);
         let sent = sent.await.unwrap();
-        sleep(Duration::from_millis(20)).await;
+        sleep(Duration::from_millis(200)).await;
         (a, sent)
     }
 
@@ -1838,12 +1874,41 @@ mod tests {
     async fn fingerprint_approves_without_ha() {
         LocalSet::new()
             .run_until(async {
-                let (a, sent) = touch_start("ok", b"RETRY:2\nOK\n", false).await;
+                let (a, sent) = touch_start("ok", &[b"RETRY:2\nOK:AUTHENTICATED\n"], false).await;
                 assert_eq!(sent, "AUTH:root:sudo:hints");
                 let r = a.get(1).unwrap();
                 assert!(r.approved());
                 assert!(!r.phone);
-                let (a, _) = touch_start("deny", b"DENY\n", false).await;
+                let (a, _) = touch_start(
+                    "again",
+                    &[
+                        b"RETRY:1\nDENY:FP_DENIED\n",
+                        b"ERROR:BUSY\n",
+                        b"OK:AUTHENTICATED\n",
+                    ],
+                    false,
+                )
+                .await;
+                assert!(a.get(1).unwrap().approved());
+                let (a, _) = touch_start(
+                    "spent",
+                    &[
+                        b"DENY:FP_DENIED\n",
+                        b"DENY:FP_DENIED\n",
+                        b"DENY:FP_DENIED\n",
+                        b"DENY:FP_DENIED\n",
+                        b"OK:AUTHENTICATED\n",
+                    ],
+                    false,
+                )
+                .await;
+                assert_eq!(a.get(1).unwrap().verdict(), Verdict::Pending);
+                let (a, _) = touch_start(
+                    "owner",
+                    &[b"DENY:NOT_OWNER\n", b"OK:AUTHENTICATED\n"],
+                    false,
+                )
+                .await;
                 assert_eq!(a.get(1).unwrap().verdict(), Verdict::Pending);
             })
             .await;
@@ -1853,7 +1918,7 @@ mod tests {
     async fn typed_password_cancels_fingerprint() {
         LocalSet::new()
             .run_until(async {
-                let (a, _) = touch_start("typed", b"RETRY:1\n", false).await;
+                let (a, _) = touch_start("typed", &[b"RETRY:1\n"], false).await;
                 let (mut reader, _peer) = pair();
                 let (writer, _outbox) = mpsc::unbounded_channel();
                 let prompt = Prompt {
