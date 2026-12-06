@@ -1,4 +1,4 @@
-%global tag 0.4.13
+%global tag 0.4.14
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sun Dec 06 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.14-1
+- Fix retire_shared_tag test in containers
+
 * Sun Dec 06 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.13-1
 - Share one phone notification tag across requests
 - Replace finished request with silent note, then clear

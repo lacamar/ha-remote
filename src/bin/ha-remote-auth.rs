@@ -2004,7 +2004,10 @@ mod tests {
             .run_until(async {
                 let a = make("");
                 let old = a.ask(Kind::Sudo, "true", 1).await.unwrap();
-                let new = a.ask(Kind::Sudo, "true", 2).await.unwrap();
+                let new = a
+                    .ask(Kind::Sudo, "true", std::process::id() as i32)
+                    .await
+                    .unwrap();
                 let sent = a.calls.borrow().len();
                 a.discard(&old);
                 sleep(Duration::from_millis(10)).await;
