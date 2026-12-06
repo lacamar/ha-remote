@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Mutex, Notify, mpsc, watch};
 use tokio::task::spawn_local;
 use tokio::time::{Instant, sleep};
 
@@ -24,6 +24,7 @@ const DENY_EVENT: &str = "Deny";
 const ACTION_EVENT: &str = "mobile_app_notification_action";
 const SOCKET: &str = ha_remote::AUTH_SOCKET;
 const PENDING: &str = "/var/lib/ha-remote/pending";
+const TAG: &str = "ha-remote";
 const IMMUROK_SOCKET: &str = "/run/immurok/pam.sock";
 const HELPER: &str = "/usr/libexec/ha-remote/pam-helper";
 const PAM_SERVICES: [&str; 4] = ["sudo", "sudo-i", "polkit-1", "login"];
@@ -555,10 +556,6 @@ impl Request {
             pending
         });
     }
-
-    fn tag(&self) -> String {
-        format!("ha-remote-{}", &self.nonce[..8])
-    }
 }
 
 type Writer = mpsc::UnboundedSender<Vec<u8>>;
@@ -578,7 +575,9 @@ struct Auth {
     never: Vec<Regex>,
     ssh_from: Vec<IpNet>,
     asked: RefCell<Vec<Instant>>,
-    stale: RefCell<Vec<String>>,
+    stale: Cell<bool>,
+    shown: RefCell<Option<String>>,
+    phone_lock: Mutex<()>,
     hold_until: Cell<Option<Instant>>,
     requests: RefCell<HashMap<i32, Rc<Request>>>,
     immurok: PathBuf,
@@ -632,11 +631,9 @@ impl Auth {
                 })
                 .collect(),
             asked: RefCell::default(),
-            stale: RefCell::new(
-                std::fs::read_to_string(PENDING)
-                    .map(|t| t.split_whitespace().map(String::from).collect())
-                    .unwrap_or_default(),
-            ),
+            stale: Cell::new(std::fs::read_to_string(PENDING).is_ok_and(|t| !t.trim().is_empty())),
+            shown: RefCell::default(),
+            phone_lock: Mutex::new(()),
             hold_until: Cell::new(None),
             requests: RefCell::default(),
             immurok: PathBuf::from(IMMUROK_SOCKET),
@@ -868,16 +865,8 @@ impl Auth {
     }
 
     fn save(&self) {
-        let tags: String = self
-            .requests
-            .borrow()
-            .values()
-            .filter(|r| r.phone)
-            .map(|r| r.tag())
-            .chain(self.stale.borrow().iter().cloned())
-            .map(|t| t + "\n")
-            .collect();
-        let _ = std::fs::write(PENDING, tags);
+        let pending = self.stale.get() || self.requests.borrow().values().any(|r| r.phone);
+        let _ = std::fs::write(PENDING, if pending { TAG } else { "" });
     }
 
     fn next_id(&self) -> u64 {
@@ -933,8 +922,7 @@ impl Auth {
         info!("asking approval for {}: {what}", kind.as_str());
         let approve = format!("HAREMOTE_APPROVE_{}", request.nonce);
         let deny = format!("HAREMOTE_DENY_{}", request.nonce);
-        let mut data =
-            json!({"tag": request.tag(), "push": {"interruption-level": "time-sensitive"}});
+        let mut data = json!({"tag": TAG, "push": {"interruption-level": "time-sensitive"}});
         if let Some(event) = &request.event {
             let cancel = Self::fire_url(DENY_EVENT, &deny, None);
             data["url"] = Self::fire_url(event, &approve, Some(&cancel)).into();
@@ -944,10 +932,13 @@ impl Auth {
             {"action": deny, "title": "Deny", "destructive": true}]);
         self.subscribe(&request);
         self.probe.notify_one();
-        let sent = self
-            .service("notify", &self.notify_service, json!({
+        let sent = {
+            let _lock = self.phone_lock.lock().await;
+            self.shown.replace(Some(request.nonce.clone()));
+            self.service("notify", &self.notify_service, json!({
                 "title": format!("{}: {}", self.name, kind.as_str()), "message": what, "data": data}))
-            .await;
+            .await
+        };
         if let Err(e) = sent {
             warn!("notify failed: {e}");
             self.discard(&request);
@@ -1023,25 +1014,40 @@ impl Auth {
             let id = self.next_id();
             self.ws_send(json!({"id": id, "type": "unsubscribe_events", "subscription": sub}));
         }
-        if request.phone {
-            let (me, tag) = (self.clone(), request.tag());
-            spawn_local(async move { me.clear(tag).await });
+        if self.shown.borrow().as_ref() == Some(&request.nonce) {
+            self.shown.replace(None);
+            self.stale.set(true);
+            let me = self.clone();
+            spawn_local(async move { me.retire().await });
         }
     }
 
-    async fn clear(&self, tag: String) {
+    async fn retire(&self) {
+        let _lock = self.phone_lock.lock().await;
+        if self.shown.borrow().is_some() || !self.stale.get() {
+            return;
+        }
+        let replaced = self
+            .service(
+                "notify",
+                &self.notify_service,
+                json!({
+                "title": self.name, "message": "No pending request",
+                "data": {"tag": TAG, "push": {"interruption-level": "passive"}}}),
+            )
+            .await;
         let cleared = self
             .service(
                 "notify",
                 &self.notify_service,
-                json!({"message": "clear_notification", "data": {"tag": &tag}}),
+                json!({"message": "clear_notification", "data": {"tag": TAG}}),
             )
             .await;
-        if let Err(e) = cleared {
-            warn!("clear {tag} failed, retry on reconnect: {e}");
-            self.stale.borrow_mut().push(tag);
-            self.save();
+        match replaced.and(cleared) {
+            Ok(()) => self.stale.set(false),
+            Err(e) => warn!("clearing the phone notification failed, retry on reconnect: {e}"),
         }
+        self.save();
     }
 
     async fn expire(self: Rc<Self>, request: Rc<Request>) {
@@ -1403,11 +1409,7 @@ impl Auth {
     }
 
     async fn on_connect(&self) {
-        let stale = self.stale.take();
-        self.save();
-        for tag in stale {
-            self.clear(tag).await;
-        }
+        self.retire().await;
         let requests: Vec<_> = self.requests.borrow().values().cloned().collect();
         for request in requests {
             self.subscribe(&request);
@@ -1982,13 +1984,13 @@ mod tests {
         LocalSet::new()
             .run_until(async {
                 let a = make("");
-                a.stale.replace(vec!["ha-remote-old".into()]);
+                a.stale.set(true);
                 let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
                 assert_eq!(r.sub.get(), None);
                 let (tx, mut rx) = mpsc::unbounded_channel();
                 a.ws.replace(Some(tx));
                 a.on_connect().await;
-                assert_eq!(last_data(&a)["tag"], "ha-remote-old");
+                assert!(last_data(&a)["actions"].is_array());
                 let sent = rx.try_recv().unwrap();
                 assert_eq!(sent, json!({"id": r.sub.get().unwrap(), "type": "subscribe_events", "event_type": "sudo: true"}));
                 assert!(rx.try_recv().is_err());
@@ -1997,19 +1999,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clear_retries_on_reconnect() {
+    async fn retire_shared_tag() {
         LocalSet::new()
             .run_until(async {
                 let a = make("");
-                let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
-                a.offline.set(true);
-                a.discard(&r);
+                let old = a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                let new = a.ask(Kind::Sudo, "true", 2).await.unwrap();
+                let sent = a.calls.borrow().len();
+                a.discard(&old);
                 sleep(Duration::from_millis(10)).await;
-                assert_eq!(*a.stale.borrow(), [r.tag()]);
+                assert_eq!(a.calls.borrow().len(), sent);
+                a.offline.set(true);
+                a.discard(&new);
+                sleep(Duration::from_millis(10)).await;
+                assert!(a.stale.get());
                 a.offline.set(false);
                 a.on_connect().await;
-                assert!(a.stale.borrow().is_empty());
-                assert_eq!(last_data(&a)["tag"], r.tag());
+                assert!(!a.stale.get());
+                let calls = a.calls.borrow();
+                let [.., replaced, cleared] = &calls[..] else {
+                    panic!()
+                };
+                assert_eq!(
+                    replaced.2["data"],
+                    json!({"tag": TAG, "push": {"interruption-level": "passive"}})
+                );
+                assert_eq!(
+                    cleared.2,
+                    json!({"message": "clear_notification", "data": {"tag": TAG}})
+                );
             })
             .await;
     }
@@ -2019,10 +2037,10 @@ mod tests {
         LocalSet::new()
             .run_until(async {
                 let a = make("timeout_s = 0");
-                let r = a.ask(Kind::Sudo, "true", 1).await.unwrap();
+                a.ask(Kind::Sudo, "true", 1).await.unwrap();
                 sleep(Duration::from_millis(10)).await;
                 assert!(a.requests.borrow().is_empty());
-                assert_eq!(last_data(&a)["tag"], r.tag());
+                assert_eq!(last_data(&a)["tag"], TAG);
             })
             .await;
     }
