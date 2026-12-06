@@ -1,4 +1,4 @@
-%global tag 0.4.10
+%global tag 0.4.11
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sun Dec 06 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.11-1
+- Update cc, find-msvc-tools, memchr, serde_json, signal-hook-registry, sync_wrapper in Cargo.lock
+
 * Sat Dec 05 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.10-1
 - immurok fingerprint alongside phone and password
 - Prompt names the sensor
