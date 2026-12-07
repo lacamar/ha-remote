@@ -1927,6 +1927,33 @@ mod tests {
         busy_cap: bool,
     }
 
+    struct Children(Vec<std::process::Child>);
+
+    impl Drop for Children {
+        fn drop(&mut self) {
+            for c in &mut self.0 {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    fn live_apps() -> ([i32; 3], Children) {
+        let spawn = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .unwrap()
+        };
+        let children = Children(vec![spawn(), spawn()]);
+        let apps = [
+            std::process::id() as i32,
+            children.0[0].id() as i32,
+            children.0[1].id() as i32,
+        ];
+        (apps, children)
+    }
+
     fn rng(seed: &Cell<u64>) -> u64 {
         let mut x = seed.get();
         x ^= x << 13;
@@ -2031,6 +2058,7 @@ mod tests {
                         .and_then(|s| s.parse().ok())
                         .unwrap_or(0x9e37_79b9_7f4a_7c15),
                 );
+                let me = std::process::id() as i32;
                 let mut runs = Vec::new();
                 for i in 0..300 {
                     let script: Vec<&'static [u8]> = (0..rng(&seed) % 6 + 1)
@@ -2052,18 +2080,18 @@ mod tests {
                         let prompt = Prompt {
                             kind: Kind::Sudo,
                             what: "true".into(),
-                            app: 1,
+                            app: me,
                         };
                         assert!(!a.start(Some(prompt), "sudo", &mut reader, &writer).await);
                         sleep(delay).await;
-                        let r = a.get(1).unwrap();
+                        let r = a.get(me).unwrap();
                         let before = r.verdict();
                         match action {
                             1 => {
                                 let prompt = Prompt {
                                     kind: Kind::Sudo,
                                     what: "true".into(),
-                                    app: 1,
+                                    app: me,
                                 };
                                 let ok = a.finish(Some(prompt), true, &mut reader, &writer).await;
                                 assert_eq!(
@@ -2154,7 +2182,7 @@ mod tests {
                 a.immurok = fake_daemon("slow", vec![b"SLOW" as &[u8]; 8], fake.clone());
                 let a = Rc::new(a);
                 let (writer, _outbox) = mpsc::unbounded_channel();
-                let apps = [1, 2, std::process::id() as i32];
+                let (apps, _children) = live_apps();
                 for app in apps {
                     let (mut reader, _peer) = pair();
                     let prompt = Prompt {
@@ -2192,7 +2220,7 @@ mod tests {
                 a.immurok = fake_daemon("shared", script, fake.clone());
                 let a = Rc::new(a);
                 let (writer, _outbox) = mpsc::unbounded_channel();
-                let apps = [1, 2, std::process::id() as i32];
+                let (apps, _children) = live_apps();
                 for app in apps {
                     let (mut reader, _peer) = pair();
                     let prompt = Prompt {

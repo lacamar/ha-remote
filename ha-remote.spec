@@ -1,4 +1,4 @@
-%global tag 0.4.16
+%global tag 0.4.17
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.17-1
+- Stress tests use live child pids
+
 * Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.16-1
 - Busy or asleep immurok no longer ends fingerprint
 - Randomized fingerprint stress tests
