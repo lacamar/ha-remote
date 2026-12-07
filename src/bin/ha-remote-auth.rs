@@ -556,7 +556,8 @@ struct Request {
     blocking: Cell<bool>,
     event: Option<String>,
     sub: Cell<Option<u64>>,
-    phone: bool,
+    phone: Cell<bool>,
+    touching: Cell<bool>,
 }
 
 impl Request {
@@ -890,7 +891,7 @@ impl Auth {
     }
 
     fn save(&self) {
-        let pending = self.stale.get() || self.requests.borrow().values().any(|r| r.phone);
+        let pending = self.stale.get() || self.requests.borrow().values().any(|r| r.phone.get());
         let _ = std::fs::write(PENDING, if pending { TAG } else { "" });
     }
 
@@ -993,7 +994,8 @@ impl Auth {
             blocking: Cell::new(false),
             event,
             sub: Cell::new(None),
-            phone,
+            phone: Cell::new(phone),
+            touching: Cell::new(false),
         });
         self.requests.borrow_mut().insert(app, request.clone());
         self.save();
@@ -1001,6 +1003,11 @@ impl Auth {
     }
 
     async fn touch(self: Rc<Self>, request: Rc<Request>, service: String) {
+        self.touch_rounds(request.clone(), service).await;
+        request.touching.set(false);
+    }
+
+    async fn touch_rounds(self: Rc<Self>, request: Rc<Request>, service: String) {
         let mut verdict = request.verdict.subscribe();
         let mut failed = 0;
         loop {
@@ -1051,7 +1058,11 @@ impl Auth {
         self.requests.borrow_mut().remove(&request.app);
         self.save();
         request.cancel();
-        if let Some(sub) = request.sub.get() {
+        self.hang_up(request);
+    }
+
+    fn hang_up(self: &Rc<Self>, request: &Rc<Request>) {
+        if let Some(sub) = request.sub.take() {
             let id = self.next_id();
             self.ws_send(json!({"id": id, "type": "unsubscribe_events", "subscription": sub}));
         }
@@ -1093,9 +1104,15 @@ impl Auth {
 
     async fn expire(self: Rc<Self>, request: Rc<Request>) {
         let deadline = Instant::now() + self.timeout;
-        while self.is_current(&request) && Instant::now() < deadline {
-            if !alive(request.app) {
-                break;
+        while self.is_current(&request) && alive(request.app) {
+            if Instant::now() >= deadline {
+                if !request.touching.get() {
+                    break;
+                }
+                if request.phone.replace(false) {
+                    self.hang_up(&request);
+                    self.save();
+                }
             }
             sleep(Duration::from_secs(1)).await;
         }
@@ -1118,7 +1135,7 @@ impl Auth {
             None if self.connected.get() => (self.ask(kind, &what, app).await, true),
             None => (None, true),
         };
-        let phone = request.as_ref().is_some_and(|r| r.phone);
+        let phone = request.as_ref().is_some_and(|r| r.phone.get());
         let request = match request {
             Some(r) => r,
             None if touch => {
@@ -1129,6 +1146,7 @@ impl Auth {
             None => return false,
         };
         if touch && fresh {
+            request.touching.set(true);
             spawn_local(self.clone().touch(request.clone(), service.to_owned()));
         }
         let _ = writer.send(
@@ -1382,7 +1400,10 @@ impl Auth {
         let Some(request) = request else {
             return;
         };
-        if request.done() || !matches!(verb, "HAREMOTE_APPROVE" | "HAREMOTE_DENY") {
+        if request.done()
+            || !request.phone.get()
+            || !matches!(verb, "HAREMOTE_APPROVE" | "HAREMOTE_DENY")
+        {
             return;
         }
         let user_id = &event["context"]["user_id"];
@@ -1910,7 +1931,7 @@ mod tests {
                 assert_eq!(sent, "AUTH:root:sudo:hints");
                 let r = a.get(1).unwrap();
                 assert!(r.approved());
-                assert!(!r.phone);
+                assert!(!r.phone.get());
                 let (a, _) = touch_start(
                     "again",
                     &[
@@ -2469,6 +2490,26 @@ mod tests {
                 sleep(Duration::from_millis(10)).await;
                 assert!(a.requests.borrow().is_empty());
                 assert_eq!(last_data(&a)["tag"], TAG);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn touch_outlives_phone_timeout() {
+        LocalSet::new()
+            .run_until(async {
+                let a = make("timeout_s = 0");
+                let r = a
+                    .ask(Kind::Sudo, "true", std::process::id() as i32)
+                    .await
+                    .unwrap();
+                r.touching.set(true);
+                sleep(Duration::from_millis(50)).await;
+                assert!(a.is_current(&r));
+                assert!(!r.phone.get());
+                r.touching.set(false);
+                sleep(Duration::from_millis(1100)).await;
+                assert!(!a.is_current(&r));
             })
             .await;
     }
