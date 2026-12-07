@@ -28,6 +28,7 @@ const TAG: &str = "ha-remote";
 const IMMUROK_SOCKET: &str = "/run/immurok/pam.sock";
 const TOUCH_ROUNDS: u32 = 4;
 const TOUCH_PAUSE: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
+const TOUCH_IDLE: Duration = Duration::from_secs(25);
 const HELPER: &str = "/usr/libexec/ha-remote/pam-helper";
 const PAM_SERVICES: [&str; 4] = ["sudo", "sudo-i", "polkit-1", "login"];
 const HOLD_MAX_S: f64 = 60.0;
@@ -327,7 +328,15 @@ fn immurok_verdict(line: &str) -> Option<Touch> {
     }
 }
 
+fn idle_is_wait(touch: Touch, took: Duration) -> Touch {
+    match touch {
+        Touch::Again if took >= TOUCH_IDLE => Touch::Wait,
+        t => t,
+    }
+}
+
 async fn immurok_auth(socket: &Path, user: &str, service: &str) -> Touch {
+    let started = Instant::now();
     if !immurok_trusted(socket) {
         return Touch::Stop;
     }
@@ -341,7 +350,7 @@ async fn immurok_auth(socket: &Path, user: &str, service: &str) -> Touch {
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         if let Some(touch) = immurok_verdict(&line) {
-            return touch;
+            return idle_is_wait(touch, started.elapsed());
         }
     }
     Touch::Wait
@@ -1825,6 +1834,22 @@ mod tests {
         assert_eq!(immurok_verdict("DENY:NOT_OWNER"), Some(Touch::Stop));
         assert_eq!(immurok_verdict("DENY:SERVICE_DISABLED"), Some(Touch::Stop));
         assert_eq!(immurok_verdict(""), Some(Touch::Stop));
+    }
+
+    #[test]
+    fn idle_timeout_spends_no_round() {
+        assert_eq!(
+            idle_is_wait(Touch::Again, Duration::from_secs(30)),
+            Touch::Wait
+        );
+        assert_eq!(
+            idle_is_wait(Touch::Again, Duration::from_secs(3)),
+            Touch::Again
+        );
+        assert_eq!(
+            idle_is_wait(Touch::Approved, Duration::from_secs(30)),
+            Touch::Approved
+        );
     }
 
     fn fake_immurok(
