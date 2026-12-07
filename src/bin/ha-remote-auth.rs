@@ -313,6 +313,7 @@ fn immurok_trusted(socket: &Path) -> bool {
 enum Touch {
     Approved,
     Again,
+    Wait,
     Stop,
 }
 
@@ -320,8 +321,8 @@ fn immurok_verdict(line: &str) -> Option<Touch> {
     match line.trim_end() {
         l if l.starts_with("RETRY:") => None,
         l if l.starts_with("OK") => Some(Touch::Approved),
-        "DENY:FP_DENIED" | "DENY:TIMEOUT" | "DENY:NOT_CONNECTED" | "DENY:NOT_VERIFIED"
-        | "ERROR:BUSY" => Some(Touch::Again),
+        "DENY:FP_DENIED" | "DENY:TIMEOUT" => Some(Touch::Again),
+        "DENY:NOT_CONNECTED" | "DENY:NOT_VERIFIED" | "ERROR:BUSY" => Some(Touch::Wait),
         _ => Some(Touch::Stop),
     }
 }
@@ -331,11 +332,11 @@ async fn immurok_auth(socket: &Path, user: &str, service: &str) -> Touch {
         return Touch::Stop;
     }
     let Ok(mut stream) = UnixStream::connect(socket).await else {
-        return Touch::Again;
+        return Touch::Wait;
     };
     let request = format!("AUTH:{user}:{service}:hints");
     if stream.write_all(request.as_bytes()).await.is_err() {
-        return Touch::Again;
+        return Touch::Wait;
     }
     let mut lines = BufReader::new(stream).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -343,7 +344,7 @@ async fn immurok_auth(socket: &Path, user: &str, service: &str) -> Touch {
             return touch;
         }
     }
-    Touch::Again
+    Touch::Wait
 }
 
 fn kill(pid: i32, sig: i32) -> io::Result<()> {
@@ -992,7 +993,8 @@ impl Auth {
 
     async fn touch(self: Rc<Self>, request: Rc<Request>, service: String) {
         let mut verdict = request.verdict.subscribe();
-        for round in 1..=TOUCH_ROUNDS {
+        let mut failed = 0;
+        loop {
             let outcome = tokio::select! {
                 o = immurok_auth(&self.immurok, &self.user.name, &service) => o,
                 _ = verdict.wait_for(|v| *v != Verdict::Pending) => return,
@@ -1000,11 +1002,15 @@ impl Auth {
             match outcome {
                 Touch::Approved => break,
                 Touch::Stop => return,
-                Touch::Again if round == TOUCH_ROUNDS => return,
-                Touch::Again => tokio::select! {
-                    _ = sleep(TOUCH_PAUSE) => {}
-                    _ = verdict.wait_for(|v| *v != Verdict::Pending) => return,
-                },
+                Touch::Again => failed += 1,
+                Touch::Wait => {}
+            }
+            if failed == TOUCH_ROUNDS {
+                return;
+            }
+            tokio::select! {
+                _ = sleep(TOUCH_PAUSE) => {}
+                _ = verdict.wait_for(|v| *v != Verdict::Pending) => return,
             }
         }
         if !self.is_current(&request) {
@@ -1814,7 +1820,8 @@ mod tests {
         assert_eq!(immurok_verdict("OK:AUTHENTICATED"), Some(Touch::Approved));
         assert_eq!(immurok_verdict("OK:PRE_AUTH"), Some(Touch::Approved));
         assert_eq!(immurok_verdict("DENY:FP_DENIED"), Some(Touch::Again));
-        assert_eq!(immurok_verdict("ERROR:BUSY"), Some(Touch::Again));
+        assert_eq!(immurok_verdict("ERROR:BUSY"), Some(Touch::Wait));
+        assert_eq!(immurok_verdict("DENY:NOT_CONNECTED"), Some(Touch::Wait));
         assert_eq!(immurok_verdict("DENY:NOT_OWNER"), Some(Touch::Stop));
         assert_eq!(immurok_verdict("DENY:SERVICE_DISABLED"), Some(Touch::Stop));
         assert_eq!(immurok_verdict(""), Some(Touch::Stop));
@@ -1910,6 +1917,301 @@ mod tests {
                 )
                 .await;
                 assert_eq!(a.get(1).unwrap().verdict(), Verdict::Pending);
+            })
+            .await;
+    }
+
+    struct Fake {
+        conns: Cell<u32>,
+        open: Cell<u32>,
+        busy_cap: bool,
+    }
+
+    fn rng(seed: &Cell<u64>) -> u64 {
+        let mut x = seed.get();
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        seed.set(x);
+        x
+    }
+
+    const POOL: [&[u8]; 7] = [
+        b"OK:AUTHENTICATED\n",
+        b"DENY:FP_DENIED\n",
+        b"ERROR:BUSY\n",
+        b"DENY:NOT_OWNER\n",
+        b"RETRY:1\nDENY:FP_DENIED\n",
+        b"HANG",
+        b"",
+    ];
+
+    fn fake_daemon(name: &str, script: Vec<&'static [u8]>, fake: Rc<Fake>) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("ha-remote-stress-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("pam.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let script = Rc::new(RefCell::new(std::collections::VecDeque::from(script)));
+        spawn_local(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let (fake, script) = (fake.clone(), script.clone());
+                let busy = fake.busy_cap && fake.open.get() > 0;
+                fake.conns.set(fake.conns.get() + 1);
+                fake.open.set(fake.open.get() + 1);
+                spawn_local(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    let reply = if busy {
+                        b"ERROR:BUSY\n" as &[u8]
+                    } else {
+                        script.borrow_mut().pop_front().unwrap_or(b"HANG")
+                    };
+                    match reply {
+                        b"HANG" => {}
+                        b"SLOW" => {
+                            sleep(Duration::from_millis(300)).await;
+                            let _ = s.write_all(b"OK:AUTHENTICATED\n").await;
+                        }
+                        b"" => {
+                            drop(s);
+                            fake.open.set(fake.open.get() - 1);
+                            return;
+                        }
+                        r => {
+                            let _ = s.write_all(r).await;
+                        }
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                    fake.open.set(fake.open.get() - 1);
+                });
+            }
+        });
+        path
+    }
+
+    fn model(script: &[&[u8]]) -> Option<bool> {
+        let mut failed = 0;
+        for reply in script.iter().chain(std::iter::repeat(&(b"HANG" as &[u8]))) {
+            match immurok_reply_of(reply) {
+                Some(Touch::Approved) => return Some(true),
+                Some(Touch::Stop) => return Some(false),
+                None => return None,
+                Some(Touch::Again) => failed += 1,
+                Some(Touch::Wait) => {}
+            }
+            if failed == TOUCH_ROUNDS {
+                return Some(false);
+            }
+        }
+        unreachable!()
+    }
+
+    fn immurok_reply_of(reply: &[u8]) -> Option<Touch> {
+        match reply {
+            b"HANG" => None,
+            b"SLOW" => Some(Touch::Approved),
+            b"" => Some(Touch::Wait),
+            r => String::from_utf8_lossy(r).lines().find_map(immurok_verdict),
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stress_random_prompts() {
+        LocalSet::new()
+            .run_until(async {
+                let seed = Cell::new(
+                    std::env::var("STRESS_SEED")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(0x9e37_79b9_7f4a_7c15),
+                );
+                let mut runs = Vec::new();
+                for i in 0..300 {
+                    let script: Vec<&'static [u8]> = (0..rng(&seed) % 6 + 1)
+                        .map(|_| POOL[(rng(&seed) % POOL.len() as u64) as usize])
+                        .collect();
+                    let action = rng(&seed) % 4;
+                    let delay = Duration::from_millis(rng(&seed) % 120);
+                    let fake = Rc::new(Fake {
+                        conns: Cell::new(0),
+                        open: Cell::new(0),
+                        busy_cap: false,
+                    });
+                    let mut a = auth("");
+                    a.immurok = fake_daemon(&format!("r{i}"), script.clone(), fake.clone());
+                    let a = Rc::new(a);
+                    runs.push(spawn_local(async move {
+                        let (mut reader, _peer) = pair();
+                        let (writer, _outbox) = mpsc::unbounded_channel();
+                        let prompt = Prompt {
+                            kind: Kind::Sudo,
+                            what: "true".into(),
+                            app: 1,
+                        };
+                        assert!(!a.start(Some(prompt), "sudo", &mut reader, &writer).await);
+                        sleep(delay).await;
+                        let r = a.get(1).unwrap();
+                        let before = r.verdict();
+                        match action {
+                            1 => {
+                                let prompt = Prompt {
+                                    kind: Kind::Sudo,
+                                    what: "true".into(),
+                                    app: 1,
+                                };
+                                let ok = a.finish(Some(prompt), true, &mut reader, &writer).await;
+                                assert_eq!(
+                                    ok,
+                                    before == Verdict::Approved,
+                                    "run {i}: typed finish"
+                                );
+                            }
+                            2 => {
+                                r.verdict.send_if_modified(|v| {
+                                    let p = *v == Verdict::Pending;
+                                    if p {
+                                        *v = Verdict::Approved;
+                                    }
+                                    p
+                                });
+                            }
+                            3 => a.discard(&r),
+                            _ => {}
+                        }
+                        sleep(Duration::from_millis(400)).await;
+                        let served = &script[..(fake.conns.get() as usize).min(script.len())];
+                        let failed = served
+                            .iter()
+                            .filter(|s| immurok_reply_of(s) == Some(Touch::Again))
+                            .count();
+                        assert!(
+                            fake.conns.get() as usize <= script.len() + 1,
+                            "run {i}: {} connections",
+                            fake.conns.get()
+                        );
+                        assert!(
+                            failed <= TOUCH_ROUNDS as usize,
+                            "run {i}: {failed} failed rounds"
+                        );
+                        if r.done() {
+                            assert_eq!(
+                                fake.open.get(),
+                                0,
+                                "run {i}: socket left open after {:?}",
+                                r.verdict()
+                            );
+                        }
+                        if action == 0 {
+                            let expect = model(&script);
+                            let got = r.verdict();
+                            match expect {
+                                Some(true) => {
+                                    assert_eq!(got, Verdict::Approved, "run {i}: {script:?}")
+                                }
+                                _ => assert_eq!(got, Verdict::Pending, "run {i}: {script:?}"),
+                            }
+                        }
+                        if r.approved() && action != 2 {
+                            assert_eq!(
+                                model(&script),
+                                Some(true),
+                                "run {i}: approved without a reachable OK"
+                            );
+                        }
+                        a.discard(&r);
+                        sleep(Duration::from_millis(50)).await;
+                        assert_eq!(
+                            fake.open.get(),
+                            0,
+                            "run {i}: socket left open after discard"
+                        );
+                        let _ = std::fs::remove_dir_all(a.immurok.parent().unwrap());
+                    }));
+                }
+                for run in runs {
+                    run.await.unwrap();
+                }
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stress_busy_daemon_does_not_spend_rounds() {
+        LocalSet::new()
+            .run_until(async {
+                let fake = Rc::new(Fake {
+                    conns: Cell::new(0),
+                    open: Cell::new(0),
+                    busy_cap: true,
+                });
+                let mut a = auth("");
+                a.immurok = fake_daemon("slow", vec![b"SLOW" as &[u8]; 8], fake.clone());
+                let a = Rc::new(a);
+                let (writer, _outbox) = mpsc::unbounded_channel();
+                let apps = [1, 2, std::process::id() as i32];
+                for app in apps {
+                    let (mut reader, _peer) = pair();
+                    let prompt = Prompt {
+                        kind: Kind::Polkit,
+                        what: "true".into(),
+                        app,
+                    };
+                    assert!(
+                        !a.start(Some(prompt), "polkit-1", &mut reader, &writer)
+                            .await
+                    );
+                }
+                sleep(Duration::from_millis(2500)).await;
+                let approved = apps
+                    .iter()
+                    .filter(|&&app| a.get(app).is_some_and(|r| r.approved()))
+                    .count();
+                let _ = std::fs::remove_dir_all(a.immurok.parent().unwrap());
+                assert_eq!(approved, 3, "{} connections", fake.conns.get());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stress_concurrent_prompts_share_one_daemon() {
+        LocalSet::new()
+            .run_until(async {
+                let fake = Rc::new(Fake {
+                    conns: Cell::new(0),
+                    open: Cell::new(0),
+                    busy_cap: true,
+                });
+                let script = vec![b"OK:AUTHENTICATED\n" as &[u8]; 64];
+                let mut a = auth("");
+                a.immurok = fake_daemon("shared", script, fake.clone());
+                let a = Rc::new(a);
+                let (writer, _outbox) = mpsc::unbounded_channel();
+                let apps = [1, 2, std::process::id() as i32];
+                for app in apps {
+                    let (mut reader, _peer) = pair();
+                    let prompt = Prompt {
+                        kind: Kind::Polkit,
+                        what: "true".into(),
+                        app,
+                    };
+                    assert!(
+                        !a.start(Some(prompt), "polkit-1", &mut reader, &writer)
+                            .await
+                    );
+                }
+                sleep(Duration::from_millis(600)).await;
+                let approved = apps
+                    .iter()
+                    .filter(|&&app| a.get(app).is_some_and(|r| r.approved()))
+                    .count();
+                let _ = std::fs::remove_dir_all(a.immurok.parent().unwrap());
+                assert_eq!(approved, 3, "{} connections", fake.conns.get());
             })
             .await;
     }
