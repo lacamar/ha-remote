@@ -2059,8 +2059,13 @@ mod tests {
                         .unwrap_or(0x9e37_79b9_7f4a_7c15),
                 );
                 let me = std::process::id() as i32;
-                let mut runs = Vec::new();
+                let mut runs: Vec<tokio::task::JoinHandle<()>> = Vec::new();
                 for i in 0..300 {
+                    if i % 50 == 0 {
+                        for run in runs.drain(..) {
+                            run.await.unwrap();
+                        }
+                    }
                     let script: Vec<&'static [u8]> = (0..rng(&seed) % 6 + 1)
                         .map(|_| POOL[(rng(&seed) % POOL.len() as u64) as usize])
                         .collect();

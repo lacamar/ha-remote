@@ -1,4 +1,4 @@
-%global tag 0.4.17
+%global tag 0.4.18
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.18-1
+- Stress test runs in batches of 50
+
 * Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.17-1
 - Stress tests use live child pids
 
