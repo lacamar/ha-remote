@@ -1,4 +1,4 @@
-%global tag 0.4.18
+%global tag 0.4.19
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.19-1
+- Fingerprint stays armed until the prompt closes
+- Idle touch timeouts spend no round
+
 * Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.18-1
 - Stress test runs in batches of 50
 
