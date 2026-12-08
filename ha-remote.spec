@@ -1,4 +1,4 @@
-%global tag 0.4.19
+%global tag 0.4.20
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Tue Dec 08 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.20-1
+- Updated getrandom 0.4.4, hyper 1.13.1, r-efi 7.2.0, serde_json 1.0.157 in Cargo.lock
+- lint and tests pass
+
 * Mon Dec 07 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.19-1
 - Fingerprint stays armed until the prompt closes
 - Idle touch timeouts spend no round
