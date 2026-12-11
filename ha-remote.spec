@@ -1,4 +1,4 @@
-%global tag 0.4.20
+%global tag 0.4.21
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Dec 11 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.21-1
+- cargo update: hyper-util 0.1.22, schannel 0.1.31, serde/serde_core/serde_derive 1.0.230
+- lint and tests pass
+
 * Tue Dec 08 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.20-1
 - Updated getrandom 0.4.4, hyper 1.13.1, r-efi 7.2.0, serde_json 1.0.157 in Cargo.lock
 - lint and tests pass
