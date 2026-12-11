@@ -1,4 +1,4 @@
-%global tag 0.4.21
+%global tag 0.4.22
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Dec 11 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.22-1
+- Rawhide COPR chroot failed because Fedora rawhide ships tokio-tungstenite 0.30.0 and Cargo.toml allo
+- widened the range to >=0.29, <0.31 and locked 0.30.0. COPR rebuild not run
+
 * Fri Dec 11 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.21-1
 - cargo update: hyper-util 0.1.22, schannel 0.1.31, serde/serde_core/serde_derive 1.0.230
 - lint and tests pass
