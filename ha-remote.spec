@@ -1,4 +1,4 @@
-%global tag 0.4.22
+%global tag 0.4.23
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Mon Dec 14 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.23-1
+- ha-remote actions are now async fns that await run_timeout and tokio sleep. The spawn_blocking, bloc
+
 * Fri Dec 11 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.22-1
 - Rawhide COPR chroot failed because Fedora rawhide ships tokio-tungstenite 0.30.0 and Cargo.toml allo
 - widened the range to >=0.29, <0.31 and locked 0.30.0. COPR rebuild not run
