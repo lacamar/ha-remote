@@ -13,7 +13,6 @@ use ha_remote::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
@@ -29,10 +28,6 @@ const CONFIRM_WINDOW_S: Duration = Duration::from_secs(20);
 const IDLE_AFTER_MS: u32 = 120_000;
 const UNLOCK_HOLD_S: Duration = Duration::from_secs(20);
 const EPOCH: &str = "1970-01-01T00:00:00+00:00";
-
-fn sleep_s(s: f64) {
-    std::thread::sleep(Duration::from_secs_f64(s));
-}
 
 fn kbd_save() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
@@ -70,16 +65,16 @@ fn percent(device: Option<&Path>) -> Option<i64> {
     (top != 0).then(|| py_round(cur as f64 * 100.0 / top as f64))
 }
 
-fn run_any(cmd: &[&str]) -> io::Result<Output> {
+async fn run_any(cmd: &[&str]) -> io::Result<Output> {
     #[cfg(test)]
     if let Some(out) = tests::fake_run(cmd) {
         return out;
     }
-    Handle::current().block_on(run_timeout(cmd, Duration::from_secs(10)))
+    run_timeout(cmd, Duration::from_secs(10)).await
 }
 
-fn run(cmd: &[&str]) -> io::Result<Output> {
-    let out = run_any(cmd)?;
+async fn run(cmd: &[&str]) -> io::Result<Output> {
+    let out = run_any(cmd).await?;
     if out.status.success() {
         return Ok(out);
     }
@@ -94,14 +89,16 @@ fn run(cmd: &[&str]) -> io::Result<Output> {
     )))
 }
 
-fn stdout(cmd: &[&str]) -> io::Result<String> {
-    run_any(cmd).map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+async fn stdout(cmd: &[&str]) -> io::Result<String> {
+    run_any(cmd)
+        .await
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
 }
 
-fn noctalia_status() -> Result<Value> {
-    Ok(serde_json::from_str(&stdout(&[
-        "noctalia", "msg", "status",
-    ])?)?)
+async fn noctalia_status() -> Result<Value> {
+    Ok(serde_json::from_str(
+        &stdout(&["noctalia", "msg", "status"]).await?,
+    )?)
 }
 
 /// The level of an `ha_remote_cmd` event: fan percentage, else light brightness 0–255.
@@ -426,7 +423,7 @@ impl Remote {
             self.poll_now.notify_one();
             let this = self.clone();
             tokio::spawn(async move {
-                if let Ok(Ok(status)) = tokio::task::spawn_blocking(noctalia_status).await
+                if let Ok(status) = noctalia_status().await
                     && status["locked"] == true
                 {
                     this.tell_auth(json!({"type": "lockscreen"}));
@@ -435,7 +432,7 @@ impl Remote {
         }
     }
 
-    fn set_percent(&self, device: &Path, pct: i64) -> io::Result<()> {
+    async fn set_percent(&self, device: &Path, pct: i64) -> io::Result<()> {
         let pct = pct.clamp(0, 100);
         // Via UPower, so noctalia's OSD and cached level follow.
         if self.dev.kbd.as_deref() == Some(device) {
@@ -444,18 +441,19 @@ impl Remote {
                 "msg",
                 "keyboard-backlight-set",
                 &pct.to_string(),
-            ])?;
+            ])
+            .await?;
         } else {
             let name = device
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            run(&["brightnessctl", "-d", &name, "set", &format!("{pct}%")])?;
+            run(&["brightnessctl", "-d", &name, "set", &format!("{pct}%")]).await?;
         }
         Ok(())
     }
 
-    fn kbd_off(&self) -> io::Result<()> {
+    async fn kbd_off(&self) -> io::Result<()> {
         let Some(kbd) = self.dev.kbd.as_deref() else {
             return Ok(());
         };
@@ -464,10 +462,10 @@ impl Remote {
         if !save.exists() {
             std::fs::write(&save, percent(Some(kbd)).unwrap_or(0).to_string())?;
         }
-        self.set_percent(kbd, 0)
+        self.set_percent(kbd, 0).await
     }
 
-    fn kbd_restore(&self) -> io::Result<()> {
+    async fn kbd_restore(&self) -> io::Result<()> {
         let save = kbd_save();
         let (Some(value), Some(kbd)) = (read(&save), self.dev.kbd.as_deref()) else {
             return Ok(());
@@ -477,31 +475,29 @@ impl Remote {
             && value.chars().all(|c| c.is_ascii_digit())
             && let Ok(v) = value.parse()
         {
-            self.set_percent(kbd, v)?;
+            self.set_percent(kbd, v).await?;
         }
         Ok(())
     }
 
-    // ---- actions (run in a worker thread)
-
-    fn lock(&self) -> Result<()> {
-        if noctalia_status()?["locked"] == true {
+    async fn lock(&self) -> Result<()> {
+        if noctalia_status().await?["locked"] == true {
             info!("already locked: screen and keyboard off");
         } else {
             info!("locking");
-            run(&["noctalia", "msg", "session", "lock"])?;
-            sleep_s(1.5);
-            if noctalia_status()?["locked"] != true {
+            run(&["noctalia", "msg", "session", "lock"]).await?;
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            if noctalia_status().await?["locked"] != true {
                 return Err("noctalia did not lock: screen left on".into());
             }
         }
-        run(&["niri", "msg", "action", "power-off-monitors"])?;
+        run(&["niri", "msg", "action", "power-off-monitors"]).await?;
         self.st().screen_off = true;
-        Ok(self.kbd_off()?)
+        Ok(self.kbd_off().await?)
     }
 
-    fn unlock(&self) -> Result<()> {
-        if noctalia_status()?["locked"] != true {
+    async fn unlock(&self) -> Result<()> {
+        if noctalia_status().await?["locked"] != true {
             info!("unlock: not locked");
             return Ok(());
         }
@@ -509,10 +505,10 @@ impl Remote {
         self.tell_auth(json!({"type": "hold", "s": UNLOCK_HOLD_S.as_secs()}));
         self.st().unlocking_until = Some(Instant::now() + UNLOCK_HOLD_S);
         self.poll_now.notify_one();
-        run(&["niri", "msg", "action", "power-on-monitors"])?;
+        run(&["niri", "msg", "action", "power-on-monitors"]).await?;
         self.st().screen_off = false;
-        sleep_s(0.5);
-        if noctalia_status()?["locked"] != true {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        if noctalia_status().await?["locked"] != true {
             return Ok(());
         }
         run(&[
@@ -526,17 +522,19 @@ impl Remote {
             "BackSpace",
             "-k",
             "Return",
-        ])?;
+        ])
+        .await?;
         Ok(())
     }
 
-    fn suspend(&self) -> Result<()> {
+    async fn suspend(&self) -> Result<()> {
         info!("suspending");
-        self.say_offline();
-        self.unless_failed(run(&["systemctl", "suspend"]))
+        self.say_offline().await;
+        self.unless_failed(run(&["systemctl", "suspend"]).await)
+            .await
     }
 
-    fn power_off(&self) -> Result<()> {
+    async fn power_off(&self) -> Result<()> {
         let armed = {
             let mut st = self.st();
             let fresh = st.armed_at.is_none_or(|t| t.elapsed() > CONFIRM_WINDOW_S);
@@ -547,48 +545,51 @@ impl Remote {
         };
         if armed {
             info!("power off armed");
-            return self.notify(
-                &format!("{} power off", self.name),
-                &format!(
-                    "Press again within {} s to power off.",
-                    CONFIRM_WINDOW_S.as_secs()
-                ),
-            );
+            return self
+                .notify(
+                    &format!("{} power off", self.name),
+                    &format!(
+                        "Press again within {} s to power off.",
+                        CONFIRM_WINDOW_S.as_secs()
+                    ),
+                )
+                .await;
         }
         info!("powering off");
-        self.say_offline();
-        self.unless_failed(run(&["systemctl", "poweroff"]))
+        self.say_offline().await;
+        self.unless_failed(run(&["systemctl", "poweroff"]).await)
+            .await
     }
 
-    fn unless_failed(&self, result: io::Result<Output>) -> Result<()> {
+    async fn unless_failed(&self, result: io::Result<Output>) -> Result<()> {
         if result.is_err() {
-            self.say_last_seen(json!(utc_now_iso()));
+            self.say_last_seen(json!(utc_now_iso())).await;
         }
         result.map(drop).map_err(Into::into)
     }
 
-    fn next_track(&self) -> Result<()> {
-        run(&["playerctl", "-p", &self.player, "next"])?;
+    async fn next_track(&self) -> Result<()> {
+        run(&["playerctl", "-p", &self.player, "next"]).await?;
         Ok(())
     }
 
-    fn pause_music(&self) -> Result<()> {
-        for player in stdout(&["playerctl", "-l"])?.split_whitespace() {
-            run_any(&["playerctl", "-p", player, "pause"])?;
+    async fn pause_music(&self) -> Result<()> {
+        for player in stdout(&["playerctl", "-l"]).await?.split_whitespace() {
+            run_any(&["playerctl", "-p", player, "pause"]).await?;
         }
         Ok(())
     }
 
-    fn job_active(&self) -> io::Result<bool> {
+    async fn job_active(&self) -> io::Result<bool> {
         if self.job_unit.is_empty() {
             return Ok(false);
         }
-        let state = stdout(&["systemctl", "--user", "is-active", &self.job_unit])?;
+        let state = stdout(&["systemctl", "--user", "is-active", &self.job_unit]).await?;
         Ok(matches!(state.trim(), "active" | "activating"))
     }
 
-    fn start_job(&self) -> Result<()> {
-        if self.job_active()? {
+    async fn start_job(&self) -> Result<()> {
+        if self.job_active().await? {
             return Ok(());
         }
         info!("starting {}", self.job_unit);
@@ -597,41 +598,46 @@ impl Remote {
             st.job_started = Some(Instant::now());
             st.job_was_active = true;
         }
-        run(&["systemctl", "--user", "start", "--no-block", &self.job_unit])?;
+        run(&["systemctl", "--user", "start", "--no-block", &self.job_unit]).await?;
         Ok(())
     }
 
-    fn cancel_job(&self) -> Result<()> {
-        if !self.job_active()? {
+    async fn cancel_job(&self) -> Result<()> {
+        if !self.job_active().await? {
             return Ok(());
         }
         info!("cancelling {}", self.job_unit);
         self.st().job_cancelled = true;
-        run(&["systemctl", "--user", "stop", "--no-block", &self.job_unit])?;
+        run(&["systemctl", "--user", "stop", "--no-block", &self.job_unit]).await?;
         Ok(())
     }
 
-    fn act(&self, action: Action) -> Result<()> {
+    async fn act(&self, action: Action) -> Result<()> {
         match action {
-            Action::Suspend => self.suspend(),
-            Action::PowerOff => self.power_off(),
-            Action::NextTrack => self.next_track(),
-            Action::StartJob => self.start_job(),
+            Action::Suspend => self.suspend().await,
+            Action::PowerOff => self.power_off().await,
+            Action::NextTrack => self.next_track().await,
+            Action::StartJob => self.start_job().await,
         }
     }
 
-    fn command(&self, target: Option<&str>, cmd: Option<&str>, pct: Option<i64>) -> Result<()> {
+    async fn command(
+        &self,
+        target: Option<&str>,
+        cmd: Option<&str>,
+        pct: Option<i64>,
+    ) -> Result<()> {
         match target {
             Some("session") => {
                 return match cmd {
-                    Some("lock") => self.lock(),
-                    Some("unlock") => self.unlock(),
+                    Some("lock") => self.lock().await,
+                    Some("unlock") => self.unlock().await,
                     _ => Ok(()),
                 };
             }
             Some("music") => {
                 if cmd == Some("off") {
-                    return self.pause_music();
+                    return self.pause_music().await;
                 }
                 if cmd == Some("level") {
                     let pct = pct.ok_or("level without a percentage")?;
@@ -641,9 +647,10 @@ impl Remote {
                         &self.player,
                         "volume",
                         &format!("{:.2}", pct as f64 / 100.0),
-                    ])?;
+                    ])
+                    .await?;
                 }
-                run(&["playerctl", "-p", &self.player, "play"])?;
+                run(&["playerctl", "-p", &self.player, "play"]).await?;
                 return Ok(());
             }
             _ => {}
@@ -657,15 +664,15 @@ impl Remote {
         let Some(device) = device else { return Ok(()) };
         if cmd == Some("off") {
             if screen {
-                run(&["niri", "msg", "action", "power-off-monitors"])?;
+                run(&["niri", "msg", "action", "power-off-monitors"]).await?;
                 self.st().screen_off = true;
             } else {
-                self.set_percent(device, 0)?;
+                self.set_percent(device, 0).await?;
             }
             return Ok(());
         }
         if screen {
-            run(&["niri", "msg", "action", "power-on-monitors"])?;
+            run(&["niri", "msg", "action", "power-on-monitors"]).await?;
             self.st().screen_off = false;
         }
         if pct.is_some() || percent(Some(device)).unwrap_or(0) == 0 {
@@ -677,13 +684,13 @@ impl Remote {
                     st.kbd_level
                 }
             };
-            self.set_percent(device, pct.unwrap_or(last))?;
+            self.set_percent(device, pct.unwrap_or(last)).await?;
         }
         Ok(())
     }
 
-    fn polkit_panel(&self, submit: bool) -> Result<()> {
-        let status = noctalia_status()?;
+    async fn polkit_panel(&self, submit: bool) -> Result<()> {
+        let status = noctalia_status().await?;
         // Keys would go to the lock screen instead.
         if status["locked"] == true
             || status.get("activePanelId").and_then(Value::as_str) != Some("polkit")
@@ -692,7 +699,8 @@ impl Remote {
         }
         if submit {
             // The OnDemand panel only gets keys while its output is focused.
-            let layers: Value = serde_json::from_str(&stdout(&["niri", "msg", "-j", "layers"])?)?;
+            let layers: Value =
+                serde_json::from_str(&stdout(&["niri", "msg", "-j", "layers"]).await?)?;
             let output = layers
                 .as_array()
                 .into_iter()
@@ -701,31 +709,38 @@ impl Remote {
                 .and_then(|la| la["output"].as_str())
                 .filter(|o| !o.is_empty());
             if let Some(output) = output {
-                run(&["niri", "msg", "action", "focus-monitor", output])?;
+                run(&["niri", "msg", "action", "focus-monitor", output]).await?;
             }
             // A window still holding focus (e.g. fullscreen over a top-layer panel) would get the keys.
-            if stdout(&["niri", "msg", "-j", "focused-window"])?.trim() != "null" {
+            if stdout(&["niri", "msg", "-j", "focused-window"])
+                .await?
+                .trim()
+                != "null"
+            {
                 warn!("polkit: panel has no keyboard focus; use a floating polkit panel");
                 return Ok(());
             }
             // The panel ignores an empty submit; the approval is what authenticates, not this text.
-            run(&["wtype", "x", "-k", "Return"])?;
+            run(&["wtype", "x", "-k", "Return"]).await?;
         } else {
-            run(&["noctalia", "msg", "panel-close", "polkit"])?;
+            run(&["noctalia", "msg", "panel-close", "polkit"]).await?;
         }
         Ok(())
     }
 
-    fn snapshot(&self) -> Result<Snapshot> {
-        let status = noctalia_status()?;
-        let power = smc(&self.hwmon)
+    async fn snapshot(&self) -> Result<Snapshot> {
+        let status = noctalia_status().await?;
+        let hwmon = self.hwmon.clone();
+        let power = tokio::task::spawn_blocking(move || smc(&hwmon))
+            .await?
             .into_iter()
             .find(|(l, _)| l == "Total System Power")
             .map(|(_, v)| v);
         let music = if self.player.is_empty() {
             String::new()
         } else {
-            stdout(&["playerctl", "-p", &self.player, "status"])?
+            stdout(&["playerctl", "-p", &self.player, "status"])
+                .await?
                 .trim()
                 .to_owned()
         };
@@ -734,7 +749,7 @@ impl Remote {
             screen: percent(self.dev.screen.as_deref()),
             keyboard: percent(self.dev.kbd.as_deref()),
             power: power.map(|p| py_round(p as f64 / 1e6)),
-            job: self.job_active()?,
+            job: self.job_active().await?,
             battery: self
                 .dev
                 .battery
@@ -755,7 +770,7 @@ impl Remote {
             title: None,
         };
         if !music.is_empty() {
-            let volume = stdout(&["playerctl", "-p", &self.player, "volume"])?;
+            let volume = stdout(&["playerctl", "-p", &self.player, "volume"]).await?;
             let volume = volume.trim();
             if !volume.is_empty() {
                 let v: f64 = volume.parse()?;
@@ -771,7 +786,8 @@ impl Remote {
                 "metadata",
                 "--format",
                 "{{artist}}\t{{title}}",
-            ])?;
+            ])
+            .await?;
             let (artist, title) = meta.trim().split_once('\t').unwrap_or((meta.trim(), ""));
             snap.artist = Some(artist.into());
             snap.title = Some(title.into());
@@ -779,26 +795,25 @@ impl Remote {
         Ok(snap)
     }
 
-    // ---- HA plumbing
-
-    fn block_on_ha<T>(&self, fut: impl Future<Output = Result<T>>) -> Result<T> {
-        Handle::current()
-            .block_on(async { tokio::time::timeout(Duration::from_secs(10), fut).await? })
+    async fn ha_within<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::time::timeout(Duration::from_secs(10), fut).await?
     }
 
-    fn notify(&self, title: &str, message: &str) -> Result<()> {
-        self.block_on_ha(self.ha(json!({"notify": {"title": title, "message": message}})))
+    async fn notify(&self, title: &str, message: &str) -> Result<()> {
+        Self::ha_within(self.ha(json!({"notify": {"title": title, "message": message}})))
+            .await
             .map(drop)
     }
 
-    fn say_offline(&self) {
-        self.say_last_seen(json!(EPOCH));
+    async fn say_offline(&self) {
+        self.say_last_seen(json!(EPOCH)).await;
     }
 
-    fn say_last_seen(&self, when: Value) {
+    async fn say_last_seen(&self, when: Value) {
         let entity = format!("sensor.{}_last_seen", self.prefix);
         if let Err(e) =
-            self.block_on_ha(self.post_state(&entity, when, json!({"device_class": "timestamp"})))
+            Self::ha_within(self.post_state(&entity, when, json!({"device_class": "timestamp"})))
+                .await
         {
             warn!("last seen notice failed: {e}");
         }
@@ -858,11 +873,8 @@ impl Remote {
             ready
         };
         if ready {
-            let this = self.clone();
-            match tokio::task::spawn_blocking(move || this.act(action)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => error!("{} failed: {e}", action.name()),
-                Err(e) => error!("{} failed: {e}", action.name()),
+            if let Err(e) = self.act(action).await {
+                error!("{} failed: {e}", action.name());
             }
         } else {
             warn!("{} ignored: cooldown", action.name());
@@ -873,19 +885,16 @@ impl Remote {
 
     async fn commands(self: Arc<Self>, mut queue: mpsc::UnboundedReceiver<Value>) {
         while let Some(data) = queue.recv().await {
-            let this = self.clone();
-            let d = data.clone();
             let result = match level(&data) {
                 Err(e) => Err(e.into()),
-                Ok(pct) => tokio::task::spawn_blocking(move || {
-                    this.command(
-                        d.get("target").and_then(Value::as_str),
-                        d.get("cmd").and_then(Value::as_str),
+                Ok(pct) => {
+                    self.command(
+                        data.get("target").and_then(Value::as_str),
+                        data.get("cmd").and_then(Value::as_str),
                         pct,
                     )
-                })
-                .await
-                .unwrap_or_else(|e| Err(e.into())),
+                    .await
+                }
             };
             if let Err(e) = result {
                 error!("command {data} failed: {e}");
@@ -912,8 +921,8 @@ impl Remote {
             } else if before == "on" && after == "off" {
                 // The agent only turns this off itself once the job is gone, so this is the user.
                 let this = self.clone();
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = this.cancel_job() {
+                tokio::spawn(async move {
+                    if let Err(e) = this.cancel_job().await {
                         error!("cancel_job failed: {e}");
                     }
                 });
@@ -957,15 +966,15 @@ impl Remote {
             Some("ha_connected") => self.reconnected(),
             Some("polkit") => {
                 let submit = msg["submit"] == true;
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = this.polkit_panel(submit) {
+                tokio::spawn(async move {
+                    if let Err(e) = this.polkit_panel(submit).await {
                         error!("polkit_panel failed: {e}");
                     }
                 });
             }
             Some("unlock") => {
-                tokio::task::spawn_blocking(move || {
-                    if let Err(e) = this.unlock() {
+                tokio::spawn(async move {
+                    if let Err(e) = this.unlock().await {
                         error!("unlock failed: {e}");
                     }
                 });
@@ -1029,8 +1038,7 @@ impl Remote {
     }
 
     async fn publish(self: &Arc<Self>) -> Result<Snapshot> {
-        let this = self.clone();
-        let s = tokio::task::spawn_blocking(move || this.snapshot()).await??;
+        let s = self.snapshot().await?;
         let changed = {
             let mut st = self.st();
             let changed = s.locked != st.locked;
@@ -1041,8 +1049,7 @@ impl Remote {
             self.tell_auth(json!({"type": "locked", "locked": s.locked}));
         }
         if !s.locked {
-            let this = self.clone();
-            tokio::task::spawn_blocking(move || this.kbd_restore()).await??;
+            self.kbd_restore().await?;
         }
         let (screen_off, unlocking_until) = {
             let mut st = self.st();
@@ -1365,6 +1372,15 @@ mod tests {
         })
     }
 
+    fn paused<T>(fut: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(fut)
+    }
+
     fn remote() -> Remote {
         let cfg = Config {
             prefix: Some("t".into()),
@@ -1394,7 +1410,7 @@ mod tests {
         pct: Option<i64>,
     ) -> (bool, Vec<String>) {
         RAN.set(Some(Vec::new()));
-        let ok = remote.command(target, cmd, pct).is_ok();
+        let ok = paused(remote.command(target, cmd, pct)).is_ok();
         let ran = RAN.take().unwrap_or_default();
         let ran = ran
             .into_iter()
@@ -1447,6 +1463,19 @@ mod tests {
             (true, vec!["niri msg action power-off-monitors".into()])
         );
         assert!(remote.st().screen_off);
+    }
+
+    #[test]
+    fn unlock_waits_on_the_runtime_clock() {
+        let remote = remote();
+        RAN.set(Some(Vec::new()));
+        let waited = paused(async {
+            let start = tokio::time::Instant::now();
+            remote.unlock().await.unwrap();
+            start.elapsed()
+        });
+        RAN.take();
+        assert_eq!(waited, Duration::from_millis(500));
     }
 
     #[test]
@@ -1605,12 +1634,10 @@ mod tests {
 
     #[test]
     fn power_off_needs_a_second_press() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _rt = rt.enter();
         let remote = remote();
         let press = || {
             RAN.set(Some(Vec::new()));
-            let _ = remote.power_off();
+            let _ = paused(remote.power_off());
             RAN.take().unwrap_or_default()
         };
         assert_eq!(press(), Vec::<String>::new());
@@ -1635,15 +1662,11 @@ mod tests {
         assert!(asks_ha());
     }
 
-    fn run_blocking(cmd: &'static [&'static str]) -> io::Result<Output> {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        rt.block_on(async { tokio::task::spawn_blocking(|| run(cmd)).await.unwrap() })
-    }
-
-    #[test]
-    fn run_fails_on_nonzero_exit() {
-        assert!(run_blocking(&["true"]).is_ok());
-        let err = run_blocking(&["sh", "-c", "echo one >&2; echo lock refused >&2; exit 3"])
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_fails_on_nonzero_exit() {
+        assert!(run(&["true"]).await.is_ok());
+        let err = run(&["sh", "-c", "echo one >&2; echo lock refused >&2; exit 3"])
+            .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("exit status: 3"), "{err}");
