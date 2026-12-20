@@ -1,4 +1,4 @@
-%global tag 0.4.23
+%global tag 0.4.24
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sun Dec 20 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.24-1
+- Cargo.lock updated to exactly the nine listed versions
+- out-of-scope updates reverted and cc pinned to 1.14.0. The syn 2 removal and the dropped once_cell e
+
 * Mon Dec 14 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.23-1
 - ha-remote actions are now async fns that await run_timeout and tokio sleep. The spawn_blocking, bloc
 
