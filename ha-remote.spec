@@ -1,4 +1,4 @@
-%global tag 0.4.24
+%global tag 0.4.25
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Tue Dec 22 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.25-1
+- Updated exactly the six listed crates in Cargo.lock (block-buffer 0.12.3, cc 1.15.0, libc 0.2.192, o
+- just lint and just test pass
+
 * Sun Dec 20 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.24-1
 - Cargo.lock updated to exactly the nine listed versions
 - out-of-scope updates reverted and cc pinned to 1.14.0. The syn 2 removal and the dropped once_cell e
