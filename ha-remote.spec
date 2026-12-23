@@ -1,4 +1,4 @@
-%global tag 0.4.25
+%global tag 0.4.26
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Wed Dec 23 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.26-1
+- Updated rustix 1.1.6 -> 1.1.7 and tokio 1.54.2 -> 1.55.0 in Cargo.lock
+- tokio adds windows-link 0.101.0 (Windows-only). just lint and just test pass (60 tests)
+
 * Tue Dec 22 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.25-1
 - Updated exactly the six listed crates in Cargo.lock (block-buffer 0.12.3, cc 1.15.0, libc 0.2.192, o
 - just lint and just test pass
