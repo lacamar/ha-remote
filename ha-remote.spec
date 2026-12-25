@@ -1,4 +1,4 @@
-%global tag 0.4.27
+%global tag 0.4.28
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Dec 25 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.28-1
+- Update cc 1.15.0 -> 1.16.0 in Cargo.lock
+- no other crate changed
+
 * Fri Dec 25 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.27-1
 - License AGPL-3.0-only
 
