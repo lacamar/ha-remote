@@ -5,7 +5,7 @@ Version:  %{tag}
 Release:  1%{?dist}
 Summary:  Control a niri laptop from Home Assistant and Apple Home
 
-License:  MIT
+License:  AGPL-3.0-only
 URL:      https://github.com/lacamar/ha-remote
 Source0:  %{url}/archive/v%{version}/%{name}-%{version}.tar.gz
 

@@ -70,3 +70,8 @@ Limits:
     just test
     just lint
     ./release
+
+## License
+
+- Copyright (C) 2026 Lachlan Marie
+- GNU Affero General Public License version 3 only (`AGPL-3.0-only`), no warranty, see `LICENSE`
