@@ -1,4 +1,4 @@
-%global tag 0.4.26
+%global tag 0.4.27
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,9 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Fri Dec 25 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.27-1
+- License AGPL-3.0-only
+
 * Wed Dec 23 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.26-1
 - Updated rustix 1.1.6 -> 1.1.7 and tokio 1.54.2 -> 1.55.0 in Cargo.lock
 - tokio adds windows-link 0.101.0 (Windows-only). just lint and just test pass (60 tests)
