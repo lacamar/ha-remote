@@ -1,4 +1,4 @@
-%global tag 0.4.28
+%global tag 0.4.29
 
 Name:     ha-remote
 Version:  %{tag}
@@ -80,6 +80,10 @@ fi
 %{_datadir}/%{name}
 
 %changelog
+* Sat Dec 26 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.29-1
+- Update proc-macro2 1.0.107 -> 1.0.109 in Cargo.lock
+- no other crate changed
+
 * Fri Dec 25 2026 Lachlan Marie <lchlnm@pm.me> - 0.4.28-1
 - Update cc 1.15.0 -> 1.16.0 in Cargo.lock
 - no other crate changed
